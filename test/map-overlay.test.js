@@ -98,3 +98,10 @@ test('overlaySignature: equal for sub-pixel moves, differs on real changes', () 
   assert.notEqual(overlaySignature({ x: 100.2, y: 200.4 }, { ...base, zoom: 17 }), sig)
   assert.notEqual(overlaySignature({ x: 100.2, y: 200.4 }, { ...base, view: 'arrow' }), sig)
 })
+
+test('mapConfigChanged detects provider change via rev with identical opaque template', async () => {
+  const { mapConfigChanged } = await import('../page/nav/map-overlay.js')
+  const base = { urlTemplate: 'https://tiles.znav.invalid/{z}/{x}/{y}.png', subdomains: [], zoom: 16 }
+  assert.equal(mapConfigChanged({ ...base, rev: 'a1' }, { ...base, rev: 'a1' }), false)
+  assert.equal(mapConfigChanged({ ...base, rev: 'a1' }, { ...base, rev: 'b2' }), true)
+})

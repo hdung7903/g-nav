@@ -24,7 +24,9 @@ const CLIP = { x0: 0, y0: L.TOP_H, x1: L.W, y1: L.BOT_Y } // route/markers are k
 const CORRIDOR_MAX = 40
 const CAPACITY = 48
 const WARNING_MS = 10000
-const TILE_TIMEOUT_MS = 20000
+// Covers phone download + image conversion + BLE transfer of one tile; 20 s was too tight for
+// slow links (TODO: measure on device and make adaptive).
+const TILE_TIMEOUT_MS = 45000
 const DOWNLOAD_DIRS = ['download', 'data://download'] // readdirSync is relative to /data; fall back to the URI form
 
 BasePage.use(pagePlugin)
@@ -176,13 +178,19 @@ Page(
         subdomains: Array.isArray(m.subdomains) ? m.subdomains : [],
         zoom,
         attribution: typeof m.attribution === 'string' ? m.attribution : '',
+        rev: typeof m.rev === 'string' ? m.rev : '', // provider change with identical opaque template
       }
       const changed = !this.cache || mapConfigChanged(this.state.map, next)
       this.state.map = next
       this.showAttribution(m.warning || topWarning)
       if (!changed) return
       const old = this.cache
-      if (old) { try { old.clear() } catch (e) { /* ignore */ } }
+      if (old) {
+        try { old.clear() } catch (e) { /* ignore */ }
+        // Keep every retired cache until its in-flight transfer settled, so rapid config changes
+        // never overlap transfers (not just the immediately previous cache).
+        this.retiredCaches = (this.retiredCaches || []).concat([old])
+      }
       const myCfg = ++this.cacheGen
       const cache = createTileCache({
         capacity: CAPACITY,
@@ -197,15 +205,17 @@ Page(
       this.cache = cache
       // Start paused until the old cache's in-flight transfer finished (no overlapping BLE transfers).
       cache.pause()
-      this.cacheHold = !!old
+      const retired = this.retiredCaches || []
+      this.cacheHold = retired.length > 0
       const go = () => {
+        this.retiredCaches = (this.retiredCaches || []).filter((c) => retired.indexOf(c) < 0)
         if (this.destroyed || myCfg !== this.cacheGen || this.cache !== cache) return
         this.cacheHold = false
         if (!this.state.requesting) cache.resume()
         this.requestTiles()
         this.scheduleRender()
       }
-      if (old) old.whenIdle().then(go, go)
+      if (retired.length) Promise.all(retired.map((c) => c.whenIdle())).then(go, go)
       else go()
       this.scheduleRender()
     },

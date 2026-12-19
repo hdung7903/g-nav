@@ -63,8 +63,19 @@ export function isValidCustomUrl(u) {
   return true
 }
 
+// Non-secret revision of the effective tile source, so the watch can tell that the provider
+// changed even though it always sees the same opaque template. A 32-bit hash cannot be
+// reversed into a long API key.
+export function configRev(base, z) {
+  const str = base.template + '|' + base.subdomains.join(',') + '|' + z
+  let h = 5381
+  for (let i = 0; i < str.length; i++) h = ((h * 33) ^ str.charCodeAt(i)) >>> 0
+  return h.toString(16)
+}
+
 function opaque(z, base, warning) {
   const map = { urlTemplate: OPAQUE_URL_TEMPLATE, subdomains: [], zoom: z, attribution: base.attribution }
+  if (base.template) map.rev = configRev(base, z)
   if (warning) map.warning = warning
   return { map, warning }
 }
@@ -110,17 +121,38 @@ export function rebuildUrl(settings, url) {
     .replace(/\{z\}/g, String(z))
     .replace(/\{x\}/g, String(x))
     .replace(/\{y\}/g, String(y))
+    .replace(/\{r\}/g, '') // retina suffix: always request 256-px tiles
 }
 
 // Wrap a host's download(url, opts). Opaque URLs are rebuilt from the CURRENT settings; any other
 // URL mentioning znav.invalid throws (the file pipeline turns that into a failed transfer);
 // unrelated URLs pass through unchanged.
+// The ZML file pipeline assigns `task.onFail = (e) => reject(Error(e.message))`, and that message
+// travels back to the watch. A platform downloader might include the real URL (with the key) in
+// it, so for rebuilt tile URLs we intercept onFail and pass a generic message instead.
+// Best effort: if the native task object refuses accessors, it is left untouched.
+export function sanitizeFailures(task) {
+  if (!task || (typeof task !== 'object' && typeof task !== 'function')) return task
+  try {
+    let handler
+    Object.defineProperty(task, 'onFail', {
+      configurable: true,
+      enumerable: false,
+      get() {
+        return handler && ((e) => handler({ message: 'Tile download failed', code: e && e.code }))
+      },
+      set(fn) { handler = typeof fn === 'function' ? fn : undefined },
+    })
+  } catch (e) { /* non-configurable native property: leave as is */ }
+  return task
+}
+
 export function wrapDownload(originalFn, getSettings) {
   return function download(url, opts) {
     if (typeof url === 'string' && /znav\.invalid/i.test(url)) {
       const real = rebuildUrl(getSettings(), url)
       if (!real) throw new Error('Rejected tile URL')
-      return originalFn.call(this, real, opts)
+      return sanitizeFailures(originalFn.call(this, real, opts))
     }
     return originalFn.call(this, url, opts)
   }

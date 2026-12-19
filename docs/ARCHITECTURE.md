@@ -179,3 +179,7 @@ response `{ ok: true, map: { urlTemplate, subdomains, zoom, attribution } }`
   settings (`{s}` → `(x+y)%n`). Other `znav.invalid` URLs are rejected (throw -> failed transfer); unrelated URLs pass through.
 - Custom `{s}` → phone-side subdomains a–c (only as a leading host label); tile.openstreetmap.{org,fr,de} / tile.osm.org (and subdomains) blocked (`OSM_TILE_POLICY`).
 - `map.warning` shown on watch (10 s) and `mapWarning` in settings. Stale `zml-download-*` files removed at startup.
+- `map.rev`: non-secret 32-bit hash of the effective tile source + zoom; the watch recreates its cache when it changes
+  (needed because the opaque template is identical for every provider). `{r}` is expanded to "" on the phone.
+- Tile download failures for rebuilt URLs reach the watch only as "Tile download failed" (no platform message).
+- Tile timeout 45 s (download + convert + BLE); all retired caches must be idle before a new cache resumes.

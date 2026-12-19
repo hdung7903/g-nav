@@ -130,3 +130,42 @@ test('OSM variants blocked', () => {
   w.host.download('https://tiles.znav.invalid/3/1/1.png')
   assert.match(w.calls[0][1], /cartocdn/)
 })
+
+test('rebuilt tile download failures do not leak the real URL', async () => {
+  const { wrapDownload } = await import('../lib/map-config.js')
+  let task
+  const orig = (url) => { task = { url }; return task }
+  const settings = { mapProvider: 'custom', mapCustomUrl: 'https://tiles.example.com/{z}/{x}/{y}.png?key=SECRETKEY123', mapZoom: '16' }
+  const dl = wrapDownload(orig, () => settings)
+  const t = dl('https://tiles.znav.invalid/16/1/2.png', {})
+  let got
+  t.onFail = (e) => { got = e }        // what ZML does
+  task.onFail({ message: 'GET ' + task.url + ' failed' }) // what a native downloader might do
+  assert.equal(got.message, 'Tile download failed')
+  assert.ok(!JSON.stringify(got).includes('SECRETKEY123'))
+  t.onFail = undefined                 // ZML clears it in finally
+  assert.equal(task.onFail, undefined)
+})
+
+test('map rev changes with provider at same zoom and never contains the key', () => {
+  const dark = buildMapConfig({ provider: 'carto-dark', zoom: '16' }).map
+  const light = buildMapConfig({ provider: 'carto-light', zoom: '16' }).map
+  const custom = buildMapConfig({ provider: 'custom', customUrl: 'https://tiles.example.com/{z}/{x}/{y}.png?key=SECRETKEY123', zoom: '16' }).map
+  assert.equal(dark.urlTemplate, light.urlTemplate)
+  assert.ok(dark.rev && light.rev && custom.rev)
+  assert.notEqual(dark.rev, light.rev)
+  assert.notEqual(dark.rev, custom.rev)
+  assert.ok(!JSON.stringify(custom).includes('SECRETKEY123'))
+  assert.ok(!JSON.stringify(custom).includes('example.com'))
+})
+
+test('{r} retina token in custom template is expanded to empty', () => {
+  const url = 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png'
+  const settings = { mapProvider: 'custom', mapCustomUrl: url, mapZoom: '16' }
+  if (!isValidCustomUrl(url)) return // rejected outright is also acceptable
+  let got
+  const dl = wrapDownload((u) => { got = u; return {} }, () => settings)
+  dl('https://tiles.znav.invalid/16/52038/28850.png', {})
+  assert.ok(!got.includes('{r}'), got)
+  assert.ok(got.endsWith('/16/52038/28850.png'), got)
+})

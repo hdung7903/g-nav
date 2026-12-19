@@ -109,7 +109,7 @@ export function configRetryDelay(attempt) {
 // True when the tile source differs (cache must be recreated).
 export function mapConfigChanged(a, b) {
   if (!a || !b) return a !== b
-  return a.urlTemplate !== b.urlTemplate || a.zoom !== b.zoom ||
+  return a.urlTemplate !== b.urlTemplate || a.zoom !== b.zoom || (a.rev || '') !== (b.rev || '') ||
     JSON.stringify(a.subdomains || []) !== JSON.stringify(b.subdomains || [])
 }
 
