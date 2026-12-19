@@ -203,3 +203,158 @@ test('reset reinitialises', () => {
   assert.equal(s.stepIndex, 1)
   assert.ok(Math.abs(s.distRemaining - 600) < 2)
 })
+
+// ---- reviewer-fix tests ----
+function straightRoute(len, spacing) {
+  const points = []
+  for (let y = 0; y <= len; y += spacing) points.push(pt(0, y))
+  return {
+    points,
+    steps: [
+      { i: 0, type: 'depart', name: '' },
+      { i: Math.round(500 / spacing), type: 'right', name: 'X' },
+      { i: Math.round(1000 / spacing), type: 'left', name: 'Y' },
+      { i: points.length - 1, type: 'arrive', name: '' },
+    ],
+  }
+}
+
+test('U-turn back along route updates distRemaining and stepIndex', () => {
+  const nav = createNavigator(straightRoute(1500, 20))
+  let s
+  for (let y = 0; y <= 1030; y += 10) s = nav.update(at(0, y))
+  assert.equal(s.stepIndex, 3) // past 'left' at 1000 m -> arrive
+  assert.ok(Math.abs(s.distRemaining - 470) < 3)
+  for (let y = 1020; y >= 490; y -= 10) s = nav.update(at(0, y))
+  assert.ok(Math.abs(s.distRemaining - 1010) < 3, 'rem=' + s.distRemaining)
+  assert.equal(s.stepIndex, 1) // 'right' at 500 m is ahead again
+  assert.equal(s.status, 'navigating')
+  // prepare alert re-armed for the step when approaching it again
+  nav.update(at(0, 300))
+  const again = []
+  for (let y = 300; y <= 480; y += 10) again.push(nav.update(at(0, y)).alert)
+  assert.ok(again.includes('prepare') || again.includes('now'))
+})
+
+test('small backward moves (<30 m) are ignored, 2 consecutive larger ones accepted', () => {
+  const nav = createNavigator(straightRoute(1500, 20))
+  nav.update(at(0, 600))
+  const a = nav.update(at(0, 700))
+  const b = nav.update(at(0, 685))
+  assert.ok(Math.abs(a.distRemaining - b.distRemaining) < 1e-6)
+  nav.update(at(0, 640))
+  const c = nav.update(at(0, 630))
+  assert.ok(Math.abs(c.distRemaining - 870) < 3, 'rem=' + c.distRemaining)
+})
+
+test('backward global re-localisation recomputes stepIndex', () => {
+  const nav = createNavigator(straightRoute(1500, 20))
+  for (let y = 0; y <= 1100; y += 10) nav.update(at(0, y))
+  assert.equal(nav.update(at(0, 1110)).stepIndex, 3)
+  const s = nav.update(at(0, 200)) // teleport back (gap) 900 m
+  assert.equal(s.stepIndex, 1)
+  assert.ok(Math.abs(s.distRemaining - 1300) < 3)
+})
+
+test('starting 100 m off-road: approaching, no off-route, then normal', () => {
+  const nav = createNavigator(lRoute())
+  const off = at(-100, 0)
+  for (let i = 0; i < 8; i++) {
+    const s = nav.update(off)
+    assert.equal(s.status, 'navigating')
+    assert.equal(s.alert, null)
+    assert.equal(s.approaching, true)
+    assert.ok(Math.abs(s.distToStep - 400) < 2, 'dToStep=' + s.distToStep)
+  }
+  const s1 = nav.update(at(-60, 0))
+  assert.equal(s1.approaching, true)
+  const s2 = nav.update(at(-10, 0))
+  assert.equal(s2.approaching, false)
+  assert.equal(s2.status, 'navigating')
+  assert.ok(Math.abs(s2.distToStep - 300) < 2)
+  assert.equal(nav.update(at(0, 30)).approaching, false)
+})
+
+test('off-route hysteresis: no flapping with jitter around 40 m', () => {
+  const nav = createNavigator(lRoute())
+  nav.update(at(0, 20))
+  const seq = [45, 45, 45]
+  let s
+  for (const x of seq) s = nav.update(at(x, 100))
+  assert.equal(s.status, 'off-route')
+  const alerts = []
+  for (const x of [38, 42, 36, 41, 30, 39, 44, 28]) {
+    s = nav.update(at(x, 100))
+    alerts.push(s.alert)
+    assert.equal(s.status, 'off-route')
+  }
+  assert.ok(alerts.every((a) => a === null))
+  assert.equal(nav.update(at(20, 100)).status, 'navigating')
+  // configurable exit
+  const nav2 = createNavigator(lRoute(), { offRouteExitMeters: 35 })
+  nav2.update(at(0, 20))
+  for (let i = 0; i < 3; i++) nav2.update(at(45, 100))
+  assert.equal(nav2.update(at(30, 100)).status, 'navigating')
+})
+
+test('unknown accuracy (undefined) is treated as a good fix', () => {
+  const nav = createNavigator(lRoute())
+  nav.update({ lat: at(0, 20).lat, lon: at(0, 20).lon })
+  let s
+  for (let i = 0; i < 3; i++) s = nav.update({ lat: at(100, 100).lat, lon: at(100, 100).lon })
+  assert.equal(s.status, 'off-route')
+})
+
+test('GPS gap > maxJumpMeters re-localises', () => {
+  const nav = createNavigator(lRoute())
+  for (let y = 0; y <= 100; y += 10) nav.update(at(0, y))
+  // gap: jump 400 m along the route (to x=100 on the east leg)
+  const s = nav.update(at(100, 300))
+  assert.ok(Math.abs(s.distRemaining - 200) < 3, 'rem=' + s.distRemaining)
+  assert.equal(s.status, 'navigating')
+  assert.equal(s.stepIndex, 2)
+  const s2 = nav.update(at(120, 300))
+  assert.ok(Math.abs(s2.distRemaining - 180) < 3)
+})
+
+test('GPS gap on a loop-ish route lands on the nearest part by progress', () => {
+  const nav = createNavigator(straightRoute(1500, 20))
+  for (let y = 0; y <= 200; y += 10) nav.update(at(0, y))
+  const s = nav.update(at(0, 900))
+  assert.ok(Math.abs(s.distRemaining - 600) < 3)
+})
+
+test('loop route (start ~ end) works and arrives only at the end', () => {
+  const points = []
+  for (let y = 0; y <= 200; y += 20) points.push(pt(0, y))
+  for (let x = 20; x <= 200; x += 20) points.push(pt(x, 200))
+  for (let y = 180; y >= 0; y -= 20) points.push(pt(200, y))
+  for (let x = 180; x >= 0; x -= 20) points.push(pt(x, 0))
+  const route = {
+    points,
+    steps: [
+      { i: 0, type: 'depart', name: '' },
+      { i: 10, type: 'right', name: '' },
+      { i: 20, type: 'right', name: '' },
+      { i: 30, type: 'right', name: '' },
+      { i: points.length - 1, type: 'arrive', name: '' },
+    ],
+  }
+  const nav = createNavigator(route)
+  const first = nav.update(at(0, 0))
+  assert.ok(Math.abs(first.distRemaining - 800) < 3)
+  assert.equal(first.status, 'navigating')
+  let s, prev = 1e9
+  const path = []
+  for (let y = 0; y <= 200; y += 5) path.push(at(0, y))
+  for (let x = 5; x <= 200; x += 5) path.push(at(x, 200))
+  for (let y = 195; y >= 0; y -= 5) path.push(at(200, y))
+  for (let x = 195; x >= 0; x -= 5) path.push(at(x, 0))
+  const arrivedAt = []
+  path.forEach((p, i) => {
+    s = nav.update(p)
+    if (s.status === 'arrived') arrivedAt.push(i)
+    else { assert.ok(s.distRemaining <= prev + 1e-6); prev = s.distRemaining }
+  })
+  assert.ok(arrivedAt.length > 0 && arrivedAt[0] >= path.length - 6, 'arrived early at ' + arrivedAt[0])
+})

@@ -2,15 +2,18 @@ import { haversine, projectOnSegment } from './geo.js'
 
 const BACK_BEFORE = 5   // segments searched behind the last match
 const FWD_AFTER = 30    // segments searched ahead of the last match
+const BACK_GUARD = 30   // metres: smaller backward moves are treated as GPS jitter
+const BACK_FIXES = 2    // consecutive backward-matching fixes needed to accept going back
 
 export function createNavigator(initialRoute, options) {
   const o = Object.assign(
-    { offRouteMeters: 40, offRouteSamples: 3, arriveMeters: 20, prepareMeters: 150, nowMeters: 30, maxJumpMeters: 150, maxAccuracy: 50 },
+    { offRouteMeters: 40, offRouteSamples: 3, arriveMeters: 20, prepareMeters: 150, nowMeters: 30, maxJumpMeters: 150, maxAccuracy: 50, offRouteExitMeters: undefined },
     options || {}
   )
+  if (o.offRouteExitMeters === undefined) o.offRouteExitMeters = o.offRouteMeters * 0.6
   let route, pts, steps, cum, total
   let lastSeg, progress, offCount, status, stepIndex, offDist
-  let prepFired, nowFired, arrivedFired
+  let prepFired, nowFired, arrivedFired, approaching, lastPos, backCount, backMode
 
   function reset(r) {
     route = r || {}
@@ -25,6 +28,10 @@ export function createNavigator(initialRoute, options) {
     status = 'navigating'
     stepIndex = firstStep()
     offDist = 0
+    approaching = pts.length >= 2
+    lastPos = null
+    backCount = 0
+    backMode = false
     prepFired = {}
     nowFired = {}
     arrivedFired = false
@@ -33,6 +40,14 @@ export function createNavigator(initialRoute, options) {
   // First step to display: skip the leading "depart" when more steps exist.
   function firstStep() {
     return steps.length > 1 && steps[0].i <= 0 ? 1 : 0
+  }
+
+  // First displayable step whose position is still ahead of `prog` (else the last step).
+  function stepFor(prog) {
+    const last = Math.max(steps.length - 1, 0)
+    let k = firstStep()
+    while (k < last && stepDist(k) <= prog) k++
+    return k
   }
 
   function stepDist(k) {
@@ -64,33 +79,69 @@ export function createNavigator(initialRoute, options) {
 
   function update(fix) {
     const p = { lat: fix.lat, lon: fix.lon }
+    // Accuracy filter is OPTIONAL: Zepp OS 4.2 Geolocation exposes no accuracy getter, so
+    // fix.accuracy is normally undefined. `undefined > maxAccuracy` is false, so a fix with
+    // unknown accuracy is treated as good. The filter only applies if a caller supplies accuracy.
     const acc = fix.accuracy
     const goodFix = !(acc > o.maxAccuracy)
     const nSeg = pts.length - 1
     let dist = 0
+    let approachDist = 0
+
+    const progressBefore = progress
+    const gap = lastPos !== null && haversine(p, lastPos) > o.maxJumpMeters
+    lastPos = p
 
     if (nSeg >= 1) {
-      let m = null
-      if (lastSeg >= 0) {
-        m = search(p, Math.max(0, lastSeg - BACK_BEFORE), Math.min(nSeg - 1, lastSeg + FWD_AFTER), progress + o.maxJumpMeters, 0.05)
+      if (approaching) {
+        // Until the user first reaches the road, do not track progress or raise off-route.
+        const g = search(p, 0, nSeg - 1, undefined, 0, 3)
+        dist = g.distance
+        if (dist <= o.offRouteMeters) approaching = false
+        else approachDist = haversine(p, pts[0])
       }
-      let cand = m ? m.prog : 0
-      if (!m || m.distance > o.offRouteMeters) {
-        const g = search(p, 0, nSeg - 1, undefined, 0, 3) // prefer earliest of near-ties
-        if (!m || g.distance < m.distance - 10) {
-          m = g
-          cand = g.prog
-          progress = cand // accept re-localisation (may go backwards)
-          lastSeg = g.seg
+      if (!approaching) {
+        let m = null
+        let relocalised = false
+        if (gap && lastSeg >= 0) {
+          // GPS gap: the local window may no longer contain the user, so search globally.
+          const g = search(p, 0, nSeg - 1, undefined, 0.05)
+          if (g.distance <= o.offRouteMeters) { m = g; relocalised = true }
         }
+        if (!m && lastSeg >= 0) {
+          m = search(p, Math.max(0, lastSeg - BACK_BEFORE), Math.min(nSeg - 1, lastSeg + FWD_AFTER), progress + o.maxJumpMeters, 0.05)
+        }
+        if (!relocalised && (!m || m.distance > o.offRouteMeters)) {
+          const g = search(p, 0, nSeg - 1, undefined, 0, 3) // prefer earliest of near-ties
+          if (!m || g.distance < m.distance - 10) {
+            m = g
+            relocalised = true
+          }
+        }
+        if (relocalised) {
+          progress = m.prog // accept re-localisation (may go backwards)
+          lastSeg = m.seg
+          backCount = 0
+          backMode = false
+        } else if (m.prog >= progress) {
+          progress = m.prog
+          lastSeg = m.seg
+          backCount = 0
+          backMode = false
+        } else if (backMode) {
+          progress = m.prog // already confirmed walking backwards: follow smoothly
+          lastSeg = m.seg
+        } else if (progress - m.prog < BACK_GUARD) {
+          backCount = 0 // small backward move = GPS jitter, ignore
+          if (lastSeg < 0) lastSeg = m.seg
+        } else if (++backCount >= BACK_FIXES) {
+          progress = m.prog // consistently further back: the user turned around
+          lastSeg = m.seg
+          backCount = 0
+          backMode = true
+        }
+        dist = m.distance
       }
-      if (cand > progress) {
-        progress = cand
-        lastSeg = m.seg
-      } else if (lastSeg < 0) {
-        lastSeg = m.seg
-      }
-      dist = m.distance
     } else if (pts.length === 1) {
       dist = haversine(p, pts[0])
     }
@@ -99,7 +150,7 @@ export function createNavigator(initialRoute, options) {
     let alert = null
 
     // Arrival (latched).
-    if (status !== 'arrived') {
+    if (status !== 'arrived' && !approaching) {
       const near = nSeg >= 1 ? progress >= total - o.arriveMeters : false
       const destNear = pts.length > 0 && haversine(p, pts[pts.length - 1]) <= o.arriveMeters && progress >= total - 4 * o.arriveMeters
       if (near || destNear || (pts.length === 1 && dist <= o.arriveMeters)) {
@@ -109,26 +160,38 @@ export function createNavigator(initialRoute, options) {
     }
 
     if (status !== 'arrived') {
-      // Off-route state machine.
-      if (dist > o.offRouteMeters) {
-        if (goodFix) {
+      // Off-route state machine with hysteresis (never during the approach phase).
+      if (!approaching && goodFix) {
+        if (status === 'off-route') {
+          if (dist < o.offRouteExitMeters) { status = 'navigating'; offCount = 0 }
+        } else if (dist > o.offRouteMeters) {
           offCount++
-          if (offCount >= o.offRouteSamples && status !== 'off-route') {
+          if (offCount >= o.offRouteSamples) {
             status = 'off-route'
             alert = 'off-route'
           }
+        } else {
+          offCount = 0
         }
-      } else if (goodFix) {
-        offCount = 0
-        status = 'navigating'
       }
 
-      // Advance step (never past the last one).
-      const last = Math.max(steps.length - 1, 0)
-      while (stepIndex < last && stepDist(stepIndex) <= progress) stepIndex++
+      // Step index is always derived from progress (works after backward moves too).
+      const prevIdx = stepIndex
+      stepIndex = stepFor(progress)
+      if (stepIndex < prevIdx) {
+        // Went back: re-arm alerts for the new step and all later ones.
+        for (let k = stepIndex; k <= prevIdx; k++) { delete prepFired[k]; delete nowFired[k] }
+      }
+
+      // Progress moved back within the same step: re-arm alerts whose thresholds are ahead again.
+      if (progress < progressBefore - 1e-9 && steps[stepIndex]) {
+        const d0 = stepDist(stepIndex) - progress
+        if (d0 > o.prepareMeters) delete prepFired[stepIndex]
+        if (d0 > o.nowMeters) delete nowFired[stepIndex]
+      }
 
       // Step alerts.
-      if (!alert && status === 'navigating' && steps[stepIndex] && steps[stepIndex].type !== 'arrive') {
+      if (!alert && !approaching && status === 'navigating' && steps[stepIndex] && steps[stepIndex].type !== 'arrive') {
         const d = stepDist(stepIndex) - progress
         if (d <= o.nowMeters) {
           if (!nowFired[stepIndex]) { nowFired[stepIndex] = true; prepFired[stepIndex] = true; alert = 'now' }
@@ -147,9 +210,10 @@ export function createNavigator(initialRoute, options) {
       status: status,
       step: arrived ? { type: 'arrive', name: step.type === 'arrive' ? step.name : '' } : step,
       stepIndex: stepIndex,
-      distToStep: arrived ? 0 : Math.max(0, stepDist(stepIndex) - progress),
-      distRemaining: arrived ? 0 : Math.max(0, total - progress),
+      distToStep: arrived ? 0 : Math.max(0, stepDist(stepIndex) - progress) + approachDist,
+      distRemaining: arrived ? 0 : Math.max(0, total - progress) + approachDist,
       offRouteDistance: offDist,
+      approaching: approaching,
       alert: alert,
     }
   }

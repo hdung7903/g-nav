@@ -9,7 +9,7 @@ export function buildUrl(profile, from, dest) {
   return `https://routing.openstreetmap.de/routed-${p}/route/v1/driving/${from.lon},${from.lat};${dest.lon},${dest.lat}?overview=full&geometries=polyline6&steps=true`
 }
 
-// Throws Error with message NO_ROUTE | NETWORK.
+// Throws Error with message NO_ROUTE | NETWORK | INTERNAL.
 export async function getRoute(from, dest, profile, fetchJson = defaultFetchJson) {
   let json
   try {
@@ -21,6 +21,8 @@ export async function getRoute(from, dest, profile, fetchJson = defaultFetchJson
   try {
     return convertRoute(json, dest, profile === 'bike' || profile === 'car' ? profile : 'foot')
   } catch (e) {
-    throw new Error('NO_ROUTE')
+    if (e && e.code === 'NO_ROUTE') throw new Error('NO_ROUTE')
+    console.log('convertRoute failed: ' + ((e && e.message) || e))
+    throw new Error('INTERNAL')
   }
 }

@@ -38,7 +38,7 @@ All requests: `{ method: string, params?: object }`. All responses: `{ ok: true,
 
 ### `GET_ROUTE`
 params: `{ from: { lat, lon } }` (destination & profile are taken from settings storage)
-response: `{ ok: true, route: Route }`, errors: `"NO_DESTINATION" | "NO_ROUTE" | "NETWORK" | string`
+response: `{ ok: true, route: Route }`, errors: `"NO_DESTINATION" | "NO_ROUTE" | "NETWORK" | "BAD_REQUEST" | "INTERNAL"`
 
 ### `GET_DESTINATION`
 response: `{ ok: true, destination: {name,lat,lon} | null, profile }`
@@ -71,6 +71,7 @@ const nav = createNavigator(route, {
   arriveMeters: 20,
   prepareMeters: 150,   // alert "prepare" once when crossing this distance to next step
   nowMeters: 30,        // alert "now" once when crossing this distance to next step
+  offRouteExitMeters: 24, // hysteresis: leave off-route only below this (default offRouteMeters*0.6)
 })
 const state = nav.update({ lat, lon, accuracy })   // call on every GPS fix
 // state = {
@@ -80,6 +81,8 @@ const state = nav.update({ lat, lon, accuracy })   // call on every GPS fix
 //   distToStep: number,            // metres along route to next manoeuvre
 //   distRemaining: number,         // metres along route to destination
 //   offRouteDistance: number,      // metres from polyline
+//   approaching: boolean,          // true until first within offRouteMeters of the route (no off-route alerts;
+//                                  // distToStep/distRemaining include straight-line distance to points[0])
 //   alert: null | "prepare" | "now" | "off-route" | "arrived"   // edge-triggered, fires once
 // }
 nav.reset(newRoute)
@@ -99,3 +102,8 @@ Also exported from `shared/geo.js`: `haversine(a, b)`, `projectOnSegment(p, a, b
 - Side service ignores unknown request methods (no reply) so ZML built-in plugins can handle theirs.
 - Side `fetch` is called in Zepp's object form `fetch({ url, method, headers })`.
 - Tests: `npm test`. Build: `npx zeus build` (produces `dist/*.zab`).
+- Nav engine progress may move backwards (U-turn): backward moves < 30 m are ignored as jitter, 2 consecutive
+  backward fixes are accepted; `stepIndex` is recomputed from progress each update and alerts re-arm on going back.
+- GPS gap > `maxJumpMeters` (150 m) triggers a global re-localisation.
+- Watch reroute uses exponential backoff 20 s → 120 s while staying off-route; resets once back on route.
+- Side service unknown request methods get no reply; unexpected conversion bugs return `INTERNAL`.

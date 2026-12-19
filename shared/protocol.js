@@ -23,7 +23,7 @@ export const ERROR = {
   NO_ROUTE: 'NO_ROUTE',
   NETWORK: 'NETWORK',
   BAD_REQUEST: 'BAD_REQUEST',
-  UNKNOWN_METHOD: 'UNKNOWN_METHOD',
+  INTERNAL: 'INTERNAL',
 }
 
 export const PROFILE = ['foot', 'bike', 'car']

@@ -76,49 +76,105 @@ function sqDist(a, b) {
   return dx * dx + dy * dy
 }
 
+function noRoute() {
+  const e = new Error('NO_ROUTE')
+  e.code = 'NO_ROUTE'
+  return e
+}
+
+function decodeGeometry(g) {
+  if (!g) return null
+  if (typeof g === 'string') return decodePolyline(g, 6)
+  if (Array.isArray(g.coordinates)) return g.coordinates.map(([lo, la]) => [la, lo])
+  return null
+}
+
+const SEARCH_WINDOW = 200
+const NEAR_SQ = 2e-5 * 2e-5 // ~2 m in degrees^2
+
+// Fallback: first point within ~2 m, else nearest, searching forward in a bounded window.
+function searchForward(full, loc, from) {
+  const end = Math.min(full.length, from + SEARCH_WINDOW)
+  let best = Infinity
+  let idx = Math.min(from, full.length - 1)
+  for (let i = from; i < end; i++) {
+    const d = sqDist(full[i], loc)
+    if (d <= NEAR_SQ) return i
+    if (d < best) { best = d; idx = i }
+  }
+  return idx
+}
+
 // opts: { tolerance=5, maxPoints=600 }
+// Throws code NO_ROUTE for unroutable/empty responses; any other exception is a bug (INTERNAL upstream).
 export function convertRoute(osrm, dest, profile, opts = {}) {
   const route = osrm && osrm.routes && osrm.routes[0]
-  if (!osrm || osrm.code !== 'Ok' || !route) {
-    const e = new Error('NO_ROUTE')
-    e.code = 'NO_ROUTE'
-    throw e
-  }
-  const geom = typeof route.geometry === 'string' ? decodePolyline(route.geometry, 6) : route.geometry.coordinates.map(([lo, la]) => [la, lo])
-  const full = geom
+  if (!osrm || osrm.code !== 'Ok' || !route) throw noRoute()
+  const full = decodeGeometry(route.geometry)
+  if (!full || full.length < 2) throw noRoute()
   const rawSteps = []
   for (const leg of route.legs || []) for (const s of leg.steps || []) rawSteps.push(s)
 
-  // Map steps to nearest original point index (monotonic search).
+  // Exact start index of each raw step in the full geometry: cumulative count of step geometry
+  // points (consecutive steps share their boundary point). Only trusted if it adds up.
+  let starts = null
+  {
+    const arr = []
+    let acc = 0
+    let ok = rawSteps.length > 0
+    for (const s of rawSteps) {
+      const g = ok ? decodeGeometry(s.geometry) : null
+      if (!g || g.length < 1) { ok = false; break }
+      arr.push(acc)
+      acc += g.length - 1
+    }
+    if (ok && acc + 1 === full.length) starts = arr
+  }
+
   const mapped = []
-  let from = 0
-  for (const s of rawSteps) {
-    const mm = mapManeuver(s.maneuver)
-    if (!mm) continue
+  let prev = 0
+  rawSteps.forEach((s, k) => {
+    const mm = mapManeuver(s.maneuver || {})
+    if (!mm) return
     let idx
     if (mm.type === MANEUVER.DEPART) idx = 0
     else if (mm.type === MANEUVER.ARRIVE) idx = full.length - 1
+    else if (starts) idx = starts[k]
     else {
-      const loc = [s.maneuver.location[1], s.maneuver.location[0]]
-      let best = Infinity
-      idx = from
-      for (let i = from; i < full.length; i++) {
-        const d = sqDist(full[i], loc)
-        if (d < best) { best = d; idx = i }
-      }
-      from = idx
+      const l = s.maneuver && s.maneuver.location
+      if (!l) return
+      idx = searchForward(full, [l[1], l[0]], prev)
     }
+    idx = Math.max(prev, Math.min(idx, full.length - 1))
+    prev = idx
     mapped.push({ rawIdx: idx, type: mm.type, exit: mm.exit, name: s.name || s.ref || '' })
+  })
+  if (!mapped.length || mapped[mapped.length - 1].type !== MANEUVER.ARRIVE) {
+    // ensure the route ends with an arrive step
+    mapped.push({ rawIdx: full.length - 1, type: MANEUVER.ARRIVE, exit: undefined, name: '' })
   }
+  mapped[mapped.length - 1].rawIdx = full.length - 1
 
   const keepIdx = simplifyToLimit(full, opts.tolerance || 5, opts.maxPoints || 600, mapped.map((m) => m.rawIdx))
   const pos = new Map(keepIdx.map((orig, k) => [orig, k]))
   const points = keepIdx.map((i) => [r5(full[i][0]), r5(full[i][1])])
+  if (points.length < 2) throw noRoute()
   const steps = mapped.map((m) => {
     const st = { i: pos.get(m.rawIdx), type: m.type, name: m.name }
     if (m.exit !== undefined) st.exit = m.exit
     return st
   })
+  // validate step indices
+  let last = 0
+  for (const st of steps) {
+    if (!Number.isInteger(st.i) || st.i < 0 || st.i > points.length - 1 || st.i < last) {
+      throw new Error('INTERNAL: invalid step index ' + st.i)
+    }
+    last = st.i
+  }
+  if (steps[steps.length - 1].type !== MANEUVER.ARRIVE || steps[steps.length - 1].i !== points.length - 1) {
+    throw new Error('INTERNAL: last step is not arrive at end')
+  }
 
   return {
     dest: { name: dest.name, lat: dest.lat, lon: dest.lon },

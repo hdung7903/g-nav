@@ -1,7 +1,8 @@
 import * as hmUI from '@zos/ui'
 import { Geolocation, Vibrator, VIBRATOR_SCENE_SHORT_STRONG, VIBRATOR_SCENE_NOTIFICATION,
   VIBRATOR_SCENE_DURATION, VIBRATOR_SCENE_STRONG_REMINDER } from '@zos/sensor'
-import { setPageBrightTime, setWakeUpRelaunch, pauseDropWristScreenOff, resetPageBrightTime } from '@zos/display'
+import { setPageBrightTime, setWakeUpRelaunch, pauseDropWristScreenOff, resetDropWristScreenOff,
+  resetPageBrightTime } from '@zos/display'
 import { BasePage } from '@zeppos/zml/base-page'
 import { createNavigator } from '../../shared/nav-engine.js'
 import { formatDistance, formatDuration } from '../../shared/geo.js'
@@ -9,6 +10,7 @@ import { METHOD } from '../../shared/protocol.js'
 import * as L from './index.layout.js'
 
 const REROUTE_MIN_MS = 20000
+const REROUTE_MAX_MS = 120000 // exponential backoff cap for consecutive failed/repeated reroutes
 const ROUTE_TIMEOUT_MS = 30000
 const KEEP_AWAKE_MS = 600000 // re-armed every 5 min while page is alive
 const ARROWS = ['depart', 'straight', 'slight-left', 'left', 'sharp-left', 'slight-right',
@@ -18,6 +20,16 @@ const ERROR_TEXT = {
   NO_DESTINATION: 'Set a destination in the Zepp app',
   NO_ROUTE: 'No route found',
   NETWORK: 'No connection (phone)',
+  INTERNAL: 'Route error (phone app)',
+}
+
+// ZML timeouts / BLE failures reject with arbitrary messages; show them as NETWORK.
+// Side-service codes are UPPER_SNAKE; anything else is a transport error.
+function errorText(err) {
+  const msg = String((err && err.message) || err || 'UNKNOWN')
+  if (ERROR_TEXT[msg]) return ERROR_TEXT[msg]
+  if (/^[A-Z_]+$/.test(msg)) return 'Error: ' + msg
+  return ERROR_TEXT.NETWORK
 }
 
 Page(
@@ -30,12 +42,14 @@ Page(
       lastRouteAt: 0,
       requesting: false,
       rerouting: false,
+      rerouteDelay: REROUTE_MIN_MS,
       awakeTimer: null,
     },
     gps: null,
     gpsCb: null,
     vibrator: null,
     w: {},
+    destroyed: false,
 
     onInit() {
       this.keepAwake()
@@ -62,10 +76,13 @@ Page(
     },
 
     onDestroy() {
+      this.destroyed = true
       this.stopGps()
       if (this.state.awakeTimer) clearInterval(this.state.awakeTimer)
       this.state.awakeTimer = null
       try { resetPageBrightTime() } catch (e) { /* ignore */ }
+      try { resetDropWristScreenOff() } catch (e) { /* ignore */ }
+      try { setWakeUpRelaunch({ relaunch: false }) } catch (e) { /* ignore */ }
       try { this.vibrator && this.vibrator.stop() } catch (e) { /* ignore */ }
     },
 
@@ -96,7 +113,7 @@ Page(
 
     onGps() {
       const g = this.gps
-      if (!g || g.getStatus() !== 'A') return
+      if (this.destroyed || !g || g.getStatus() !== 'A') return
       const lat = g.getLatitude()
       const lon = g.getLongitude()
       if (typeof lat !== 'number' || typeof lon !== 'number' || (lat === 0 && lon === 0)) return
@@ -127,6 +144,7 @@ Page(
         { timeout: ROUTE_TIMEOUT_MS }
       )
         .then((res) => {
+          if (this.destroyed) return
           st.requesting = false
           if (!res || !res.ok || !res.route) {
             throw new Error((res && res.error) || 'UNKNOWN')
@@ -142,14 +160,14 @@ Page(
           this.handleState(st.nav.update(st.fix))
         })
         .catch((err) => {
+          if (this.destroyed) return
           st.requesting = false
           st.rerouting = false
           if (reroute && st.nav) {
             // keep navigating on old route; will retry after debounce
             return
           }
-          const msg = String((err && err.message) || err || 'UNKNOWN')
-          this.setPhase('error', ERROR_TEXT[msg] || 'Error: ' + msg)
+          this.setPhase('error', errorText(err))
         })
     },
 
@@ -163,9 +181,16 @@ Page(
         this.setPhase('arrived')
         return
       }
-      if (s.status === 'off-route' && !st.requesting && Date.now() - st.lastRouteAt >= REROUTE_MIN_MS) {
-        st.rerouting = true
-        this.fetchRoute(true)
+      if (s.status === 'off-route') {
+        // Exponential backoff so a persistent off-route (e.g. bad GPS, unreachable road)
+        // doesn't reroute + vibrate every 20 s forever.
+        if (!st.requesting && Date.now() - st.lastRouteAt >= st.rerouteDelay) {
+          st.rerouting = true
+          st.rerouteDelay = Math.min(st.rerouteDelay * 2, REROUTE_MAX_MS)
+          this.fetchRoute(true)
+        }
+      } else if (s.status === 'navigating') {
+        st.rerouteDelay = REROUTE_MIN_MS
       }
       this.renderNav(s)
     },
@@ -195,6 +220,7 @@ Page(
       let road = (s.step && s.step.name) || ''
       if (type === 'roundabout' && s.step && s.step.exit) road = 'Exit ' + s.step.exit + (road ? ' - ' + road : '')
       if (off) road = this.state.rerouting ? 'Off route - recalculating...' : 'Off route'
+      else if (s.approaching) road = 'Head to the route'
       w.road.setProperty(hmUI.prop.TEXT, road)
       w.road.setProperty(hmUI.prop.COLOR, off ? L.RED : L.GREY)
       const route = this.state.route
