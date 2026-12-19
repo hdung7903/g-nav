@@ -6,6 +6,13 @@ const PROFILES = [
   { key: 'car', label: 'Car / Ô tô' },
 ]
 
+const MAP_PROVIDERS = [
+  { key: 'carto-dark', label: 'CARTO Dark (AMOLED)' },
+  { key: 'carto-light', label: 'CARTO Light' },
+  { key: 'custom', label: 'Custom' },
+]
+const MAP_ZOOMS = ['15', '16', '17']
+
 function readJson(v, fallback) {
   if (!v) return fallback
   try {
@@ -28,6 +35,18 @@ AppSettingsPage({
       : status === 'empty' ? 'No results / Không có kết quả'
       : status === 'error' ? 'Search failed / Lỗi tìm kiếm'
       : ''
+
+    const mapProvider = MAP_PROVIDERS.some((p) => p.key === store.getItem('mapProvider'))
+      ? store.getItem('mapProvider')
+      : 'carto-dark'
+    const mapZoom = MAP_ZOOMS.includes(store.getItem('mapZoom')) ? store.getItem('mapZoom') : '16'
+    const choiceStyle = (on) => ({
+      fontSize: '14px',
+      borderRadius: '20px',
+      margin: '4px',
+      background: on ? '#1a73e8' : '#999',
+      color: 'white',
+    })
 
     const card = { padding: '12px', margin: '8px 0', borderRadius: '8px', background: '#f2f2f2' }
 
@@ -68,6 +87,47 @@ AppSettingsPage({
             }),
           ),
         ),
+      ]),
+
+      Section({}, [
+        Text({ bold: true }, 'Map / Bản đồ'),
+        Text({ paragraph: true, style: { fontSize: '12px' } }, 'Tile source / Nguồn bản đồ (CARTO Dark recommended for AMOLED / khuyên dùng cho AMOLED)'),
+        View(
+          { style: { display: 'flex', flexDirection: 'row', flexWrap: 'wrap' } },
+          MAP_PROVIDERS.map((p) =>
+            Button({
+              label: (p.key === mapProvider ? '● ' : '○ ') + p.label,
+              style: choiceStyle(p.key === mapProvider),
+              onClick: () => store.setItem('mapProvider', p.key),
+            }),
+          ),
+        ),
+        mapProvider === 'custom'
+          ? TextInput({
+              label: 'Custom tile URL / Địa chỉ tile tùy chỉnh',
+              placeholder: 'https://api.maptiler.com/maps/streets-v2/256/{z}/{x}/{y}.png?key=KEY',
+              value: store.getItem('mapCustomUrl') || '',
+              onChange: (value) => {
+                store.setItem('mapCustomUrl', value)
+              },
+            })
+          : null,
+        mapProvider === 'custom'
+          ? Text({ paragraph: true, style: { fontSize: '12px' } }, 'Must be https and contain {z} {x} {y}. Keep your key private / Giữ kín API key.')
+          : null,
+        Text({ paragraph: true, style: { fontSize: '12px' } }, 'Zoom'),
+        View(
+          { style: { display: 'flex', flexDirection: 'row', flexWrap: 'wrap' } },
+          MAP_ZOOMS.map((z) =>
+            Button({
+              label: (z === mapZoom ? '● ' : '○ ') + z,
+              style: choiceStyle(z === mapZoom),
+              onClick: () => store.setItem('mapZoom', z),
+            }),
+          ),
+        ),
+        Text({ paragraph: true, style: { fontSize: '12px' } }, '16 = default. 17 = more detail, more tiles to transfer / chi tiết hơn, tải nhiều tile hơn.'),
+        Text({ paragraph: true, style: { fontSize: '12px', color: '#666' } }, 'Map tiles © OpenStreetMap contributors, © CARTO. Free tile services have fair-use limits.'),
       ]),
 
       Section({}, [

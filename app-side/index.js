@@ -1,4 +1,5 @@
 import { BaseSideService } from '@zeppos/zml/base-side'
+import { sidePlugin } from '@zeppos/zml/file-pipeline/side'
 import { geocode } from './geocode.js'
 import { createHandler } from './handler.js'
 
@@ -25,6 +26,8 @@ async function runSearch(query) {
     settings.settingsStorage.setItem('searchStatus', 'error')
   }
 }
+
+BaseSideService.use(sidePlugin)
 
 AppSideService(
   BaseSideService({

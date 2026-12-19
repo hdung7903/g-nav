@@ -1,5 +1,6 @@
 // Pure request handler (no Zepp imports) so it can be unit tested in node.
 import { getRoute } from './route.js'
+import { buildMapConfig } from './lib/map-config.js'
 import { fetchJson as defaultFetchJson } from './lib/http.js'
 
 function readJson(v) {
@@ -32,6 +33,15 @@ export function createHandler({ getItem, fetchJson = defaultFetchJson }) {
     const params = (req && req.params) || {}
     if (method === 'GET_DESTINATION') {
       res(null, { ok: true, destination: getDestination(), profile: getProfile() })
+      return
+    }
+    if (method === 'GET_MAP_CONFIG') {
+      const cfg = buildMapConfig({
+        provider: getItem('mapProvider'),
+        customUrl: getItem('mapCustomUrl'),
+        zoom: getItem('mapZoom'),
+      })
+      res(null, { ok: true, ...cfg })
       return
     }
     if (method === 'GET_ROUTE') {

@@ -486,3 +486,14 @@ test('walking back beyond prepareMeters re-arms the step alerts', () => {
   for (let y = 100; y <= 290; y += 5) again.push(nav.update(at(0, y)).alert)
   assert.ok(again.includes('prepare') && again.includes('now'))
 })
+
+test('state exposes read-only segIndex tracking the current route segment', () => {
+  const nav = createNavigator(lRoute())
+  const s0 = nav.update(at(0, 10))
+  assert.equal(typeof s0.segIndex, 'number')
+  assert.equal(s0.segIndex, 0)
+  const s1 = nav.update(at(0, 140))
+  assert.equal(s1.segIndex, 2)
+  const s2 = nav.update(at(150, 300))
+  assert.ok(s2.segIndex >= 8, 'segIndex=' + s2.segIndex)
+})

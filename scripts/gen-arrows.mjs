@@ -76,13 +76,13 @@ function hit(sh, x, y) {
   }
   return false
 }
-function render(size, shapes, ss = 4) {
+function render(size, shapes, ss = 4, scale = 1) {
   const buf = Buffer.alloc(size * size * 4)
   for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
     // accumulate premultiplied colour over subsamples
     let r = 0, g = 0, b = 0, a = 0
     for (let sy = 0; sy < ss; sy++) for (let sx = 0; sx < ss; sx++) {
-      const px = x + (sx + 0.5) / ss, py = y + (sy + 0.5) / ss
+      const px = (x + (sx + 0.5) / ss) / scale, py = (y + (sy + 0.5) / ss) / scale
       let col = null
       for (const sh of shapes) if (hit(sh, px, py)) col = sh.k === 'clear' ? null : sh.col
       if (col) { r += col[0]; g += col[1]; b += col[2]; a++ }
@@ -169,5 +169,8 @@ function icon() {
 
 mkdirSync(join(OUT, 'arrows'), { recursive: true })
 for (const [name, fn] of Object.entries(A)) writeFileSync(join(OUT, 'arrows', `${name}.png`), render(200, fn()))
+// 96x96 variants for the map-view turn card (same shapes, sampled at 0.48 scale)
+mkdirSync(join(OUT, 'arrows_small'), { recursive: true })
+for (const [name, fn] of Object.entries(A)) writeFileSync(join(OUT, 'arrows_small', `${name}.png`), render(96, fn(), 4, 0.48))
 writeFileSync(join(OUT, 'icon.png'), icon())
-console.log(`wrote ${Object.keys(A).length} arrows + icon to ${OUT}`)
+console.log(`wrote ${Object.keys(A).length} arrows (200px + 96px) + icon to ${OUT}`)

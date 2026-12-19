@@ -114,3 +114,57 @@ Also exported from `shared/geo.js`: `haversine(a, b)`, `projectOnSegment(p, a, b
   earliest segment (within 15 m of the nearest) so loop routes start at the beginning.
 - prepare/now alerts re-arm within a step only after moving back beyond `prepareMeters` (or stepIndex decreasing).
 - Watch: request rejection (BLE/timeout) -> "No connection"; exceptions in local handling -> "Watch app error".
+
+---------------------------------------------------------------------------------------------------
+# Map view (raster tiles) — v2 contract
+
+Goal: a real map (raster tiles) on the watch, north-up, user position centred (slightly below centre),
+route line + next-turn marker drawn on top, compact turn card. Tap toggles map view ⇄ big-arrow view.
+
+## Transport
+Watch pulls tiles itself with ZML file pipeline: `BasePage.use(pagePlugin)` from
+`@zeppos/zml/file-pipeline/page` and `BaseSideService.use(sidePlugin)` from `@zeppos/zml/file-pipeline/side`.
+`const path = await this.downloadFile(url, { convertImage: true, timeout: 60000 })` → phone downloads the PNG,
+converts it for the device, sends via BLE, resolves with the watch file path (usable as IMG `src`).
+Caller owns the file: delete with `rmSync({ path })` from `@zos/fs` on eviction.
+One download at a time (BLE is slow); priority: visible tiles first, then corridor tiles ahead on the route.
+
+## Map config (BLE method `GET_MAP_CONFIG`, side service → watch)
+response `{ ok: true, map: { urlTemplate, subdomains, zoom, attribution } }`
+- `urlTemplate`: contains `{z}`, `{x}`, `{y}` and optionally `{s}` (subdomain) and `{r}` (retina suffix → "").
+- Settings keys (setting app): `mapProvider` = `"carto-dark" | "carto-light" | "custom"` (default `carto-dark`),
+  `mapCustomUrl` (template incl. any API key, e.g. MapTiler `https://api.maptiler.com/maps/streets-v2/256/{z}/{x}/{y}.png?key=KEY`),
+  `mapZoom` = `"15" | "16" | "17"` (default `"16"`).
+- Presets: carto-dark `https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png`, carto-light
+  `https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png`, subdomains `["a","b","c","d"]`,
+  attribution `"© OpenStreetMap © CARTO"`. Custom: attribution `"© OpenStreetMap"`.
+- tile.openstreetmap.org is NOT offered (its usage policy forbids app bulk/prefetch use).
+
+## Pure helpers (`shared/`, no Zepp imports, unit-tested)
+`shared/mercator.js`
+- `TILE = 256`
+- `project(lat, lon, z)` → `{ x, y }` global pixel coords (Web Mercator, 256-px tiles)
+- `unproject(x, y, z)` → `{ lat, lon }`
+- `tileUrl(template, z, x, y, subdomains)` → string (subdomain picked deterministically by (x+y) % n)
+`shared/tile-plan.js`
+- `visibleTiles(center /*{x,y} global px*/, view /*{w,h, cx, cy} screen px; cx,cy = where center is drawn*/, z, margin = 0)`
+  → `[{ z, x, y, key: "z/x/y", sx, sy }]` where sx,sy = screen position of the tile's top-left corner.
+- `corridorTiles(points /*[[lat,lon]]*/, z, fromIndex = 0, bufferTiles = 1, maxTiles = 200)`
+  → `[{ z, x, y, key }]` unique, ordered along the route starting at `fromIndex`.
+- `createTileCache({ capacity = 48, download /*(tile)=>Promise<path>*/, remove /*(path)=>void*/, onReady /*(tile, path)=>void*/ })`
+  → `{ want(tilesInPriorityOrder), get(key) → path|undefined, clear() }`
+  `want()` replaces the pending queue (keeping order, skipping cached / in-flight), runs downloads strictly one
+  at a time, calls `onReady` when each lands, evicts least-recently-wanted entries beyond capacity (calls
+  `remove(path)`), never evicts tiles in the latest `want` list's first `capacity/2` entries, retries a failed
+  tile at most 2 times with backoff, and stops calling back after `clear()`.
+
+## Watch rendering (page)
+- Screen 390×450. User drawn at (195, 260). Tiles = IMG widgets (pool of ~12) positioned via
+  `setProperty(hmUI.prop.MORE, { x, y, src })`; hidden when not needed; missing tiles show the black background.
+- Route overlay: one CANVAS widget full-screen on top of tiles; on each fix `clear()` then draw the visible route
+  polyline (projected, width ~8, colour 0x00C853), the next manoeuvre point (white circle) and the user marker
+  (blue circle with white ring). Destination = red circle.
+- Turn card: top band (dark, ~110 px): small arrow (96×96, `assets/common.s/arrows_small/<type>.png`), distance,
+  road name. Bottom band: remaining distance · ETA · attribution (tiny, grey).
+- Tile requests: on every fix → `cache.want([...visibleTiles(margin 1), ...corridorTiles(ahead from current
+  segment, limited to ~40)])`; after a route arrives prefetch the corridor.

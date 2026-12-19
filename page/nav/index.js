@@ -3,13 +3,26 @@ import { Geolocation, Vibrator, VIBRATOR_SCENE_SHORT_STRONG, VIBRATOR_SCENE_NOTI
   VIBRATOR_SCENE_DURATION, VIBRATOR_SCENE_STRONG_REMINDER } from '@zos/sensor'
 import { setPageBrightTime, setWakeUpRelaunch, pauseDropWristScreenOff, resetDropWristScreenOff,
   resetPageBrightTime } from '@zos/display'
+import { rmSync } from '@zos/fs'
 import { BasePage } from '@zeppos/zml/base-page'
+import { pagePlugin } from '@zeppos/zml/file-pipeline/page'
 import { createNavigator } from '../../shared/nav-engine.js'
 import { formatDistance, formatDuration } from '../../shared/geo.js'
 import { METHOD } from '../../shared/protocol.js'
+import { project, tileUrl } from '../../shared/mercator.js'
+import { visibleTiles, corridorTiles, createTileCache } from '../../shared/tile-plan.js'
+import { routeOverlay, toScreen, inRect, assignTiles } from './map-overlay.js'
 import * as L from './index.layout.js'
 import { interpretRouteResponse, ERROR_TEXT } from './route-result.js'
 
+const MAP_CONFIG_TIMEOUT_MS = 20000
+const MAP_REDRAW_MS = 150
+const DEFAULT_ZOOM = 16
+const VIEW = { w: L.W, h: L.H, cx: L.MAP_CX, cy: L.MAP_CY }
+const CLIP = { x0: 0, y0: L.TOP_H, x1: L.W, y1: L.BOT_Y } // route/markers are kept between the bands
+const CORRIDOR_MAX = 40
+
+BasePage.use(pagePlugin)
 
 const REROUTE_MIN_MS = 20000
 const REROUTE_MAX_MS = 120000 // exponential backoff cap for consecutive failed/repeated reroutes
@@ -30,7 +43,12 @@ Page(
       rerouting: false,
       rerouteDelay: REROUTE_MIN_MS,
       awakeTimer: null,
+      view: 'map', // map | arrow
+      map: null, // { urlTemplate, subdomains, zoom, attribution } once GET_MAP_CONFIG succeeded
+      lastS: null, // latest nav state
     },
+    cache: null,
+    renderTimer: null,
     gps: null,
     gpsCb: null,
     vibrator: null,
@@ -52,6 +70,7 @@ Page(
       w.remain = hmUI.createWidget(hmUI.widget.TEXT, L.REMAIN)
       w.eta = hmUI.createWidget(hmUI.widget.TEXT, L.ETA)
       w.status = hmUI.createWidget(hmUI.widget.TEXT, L.STATUS)
+      this.buildMap()
       w.retry = hmUI.createWidget(hmUI.widget.BUTTON, {
         ...L.RETRY,
         click_func: () => this.retry(),
@@ -59,11 +78,176 @@ Page(
       this.vibrator = new Vibrator()
       this.setPhase('gps')
       this.startGps()
+      this.fetchMapConfig()
+    },
+
+    // ---- map view ----
+    buildMap() {
+      const w = this.w
+      w.tiles = []
+      for (let i = 0; i < L.TILE_POOL; i++) {
+        const t = hmUI.createWidget(hmUI.widget.IMG, { ...L.TILE })
+        t.setProperty(hmUI.prop.VISIBLE, false)
+        w.tiles.push(t)
+      }
+      w.topBg = hmUI.createWidget(hmUI.widget.FILL_RECT, L.TOP_BG)
+      w.botBg = hmUI.createWidget(hmUI.widget.FILL_RECT, L.BOT_BG)
+      w.arrowS = hmUI.createWidget(hmUI.widget.IMG, L.ARROW_S)
+      w.distS = hmUI.createWidget(hmUI.widget.TEXT, L.DIST_S)
+      w.roadS = hmUI.createWidget(hmUI.widget.TEXT, L.ROAD_S)
+      w.remainS = hmUI.createWidget(hmUI.widget.TEXT, L.REMAIN_S)
+      w.attrS = hmUI.createWidget(hmUI.widget.TEXT, L.ATTR_S)
+      // Overlay canvas is top-most (below retry): it also acts as the tap target for the view toggle.
+      w.canvas = hmUI.createWidget(hmUI.widget.CANVAS, {
+        ...L.MAP_CANVAS,
+        click_up: () => this.toggleView(),
+      })
+      w.mapGroup = [...w.tiles, w.topBg, w.botBg, w.arrowS, w.distS, w.roadS, w.remainS, w.attrS]
+      w.arrowGroup = [w.arrow, w.dist, w.road, w.line, w.remain, w.eta]
+    },
+
+    fetchMapConfig() {
+      // Failure is not fatal: map view then shows the black background with the route overlay only.
+      this.request({ method: METHOD.GET_MAP_CONFIG }, { timeout: MAP_CONFIG_TIMEOUT_MS }).then(
+        (res) => {
+          if (this.destroyed) return
+          try {
+            const m = res && res.ok && res.map
+            if (!m || typeof m.urlTemplate !== 'string') return
+            const zoom = Math.max(1, Math.min(19, parseInt(m.zoom, 10) || DEFAULT_ZOOM))
+            this.state.map = {
+              urlTemplate: m.urlTemplate,
+              subdomains: Array.isArray(m.subdomains) ? m.subdomains : [],
+              zoom,
+              attribution: typeof m.attribution === 'string' ? m.attribution : '',
+            }
+            this.w.attrS.setProperty(hmUI.prop.TEXT, this.state.map.attribution)
+            this.cache = createTileCache({
+              capacity: 48,
+              download: (t) => this.downloadFile(
+                tileUrl(this.state.map.urlTemplate, t.z, t.x, t.y, this.state.map.subdomains),
+                { convertImage: true, timeout: 60000 }
+              ),
+              remove: (path) => { try { rmSync({ path }) } catch (e) { /* ignore */ } },
+              onReady: () => this.scheduleRender(),
+            })
+            this.requestTiles()
+            this.scheduleRender()
+          } catch (e) {
+            console.log('ZNav map config error: ' + (e && e.message))
+          }
+        },
+        () => { /* map unavailable: overlay only */ }
+      )
+    },
+
+    toggleView() {
+      const st = this.state
+      if (this.destroyed || st.phase !== 'navigating') return
+      st.view = st.view === 'map' ? 'arrow' : 'map'
+      this.applyView()
+      if (st.view === 'map') {
+        this.requestTiles()
+        this.scheduleRender()
+      }
+    },
+
+    applyView() {
+      const w = this.w
+      const st = this.state
+      const nav = st.phase === 'navigating'
+      const map = nav && st.view === 'map'
+      const vis = (widget, v) => widget.setProperty(hmUI.prop.VISIBLE, v)
+      w.mapGroup.forEach((x) => vis(x, map))
+      if (map) w.tiles.forEach((t) => vis(t, false)) // re-shown by renderMap as needed
+      w.arrowGroup.forEach((x) => vis(x, nav && !map))
+      vis(w.canvas, nav)
+      if (!map) {
+        try { w.canvas.clear() } catch (e) { /* ignore */ }
+      }
+      if (nav && st.lastS) this.renderNav(st.lastS)
+    },
+
+    currentZoom() {
+      return this.state.map ? this.state.map.zoom : DEFAULT_ZOOM
+    },
+
+    requestTiles() {
+      const st = this.state
+      if (!this.cache || !st.map || !st.fix || !st.route || st.view !== 'map' || st.phase !== 'navigating') return
+      try {
+        const z = st.map.zoom
+        const c = project(st.fix.lat, st.fix.lon, z)
+        const from = st.lastS && typeof st.lastS.segIndex === 'number' ? st.lastS.segIndex : 0
+        const want = [
+          ...visibleTiles(c, VIEW, z, 1),
+          ...corridorTiles(st.route.points, z, from, 1, CORRIDOR_MAX),
+        ]
+        this.cache.want(want)
+      } catch (e) {
+        console.log('ZNav tile request error: ' + (e && e.message))
+      }
+    },
+
+    scheduleRender() {
+      if (this.destroyed || this.renderTimer) return
+      this.renderTimer = setTimeout(() => {
+        this.renderTimer = null
+        if (this.destroyed) return
+        try { this.renderMap() } catch (e) { console.log('ZNav map render error: ' + (e && e.message)) }
+      }, MAP_REDRAW_MS)
+    },
+
+    renderMap() {
+      const st = this.state
+      const w = this.w
+      if (this.destroyed || st.phase !== 'navigating' || st.view !== 'map' || !st.fix || !st.route) return
+      const z = this.currentZoom()
+      const center = project(st.fix.lat, st.fix.lon, z)
+      // tiles
+      const used = st.map && this.cache
+        ? assignTiles(visibleTiles(center, VIEW, z, 0), (k) => this.cache.get(k), L.TILE_POOL)
+        : []
+      for (let i = 0; i < w.tiles.length; i++) {
+        const t = w.tiles[i]
+        const u = used[i]
+        if (u) {
+          t.setProperty(hmUI.prop.MORE, { x: u.x, y: u.y, w: L.TILE_SIZE, h: L.TILE_SIZE, src: u.src })
+          t.setProperty(hmUI.prop.VISIBLE, true)
+        } else t.setProperty(hmUI.prop.VISIBLE, false)
+      }
+      // overlay
+      const proj = (lat, lon) => project(lat, lon, z)
+      const s = st.lastS
+      const pts = st.route.points
+      const ov = routeOverlay(pts, proj, center, VIEW, CLIP, { fromIndex: s ? s.segIndex : 0 })
+      const cv = w.canvas
+      cv.clear()
+      cv.setPaint({ color: L.ROUTE, line_width: 8 })
+      for (const l of ov.lines) cv.drawLine({ x1: l[0], y1: l[1], x2: l[2], y2: l[3], color: L.ROUTE, line_width: 8 })
+      for (const j of ov.joints) cv.drawCircle({ center_x: j[0], center_y: j[1], radius: 4, color: L.ROUTE })
+      const dot = (p, r, color) => {
+        if (inRect(p, CLIP)) cv.drawCircle({ center_x: p.x, center_y: p.y, radius: r, color })
+      }
+      const dest = st.route.dest
+      if (dest && typeof dest.lat === 'number') dot(toScreen(dest.lat, dest.lon, proj, center, VIEW), 11, L.DEST)
+      const step = s && st.route.steps && st.route.steps[s.stepIndex]
+      if (step && pts[step.i] && step.type !== 'arrive') {
+        const p = toScreen(pts[step.i][0], pts[step.i][1], proj, center, VIEW)
+        dot(p, 12, 0xffffff)
+        dot(p, 6, 0x000000)
+      }
+      cv.drawCircle({ center_x: L.MAP_CX, center_y: L.MAP_CY, radius: 14, color: 0xffffff })
+      cv.drawCircle({ center_x: L.MAP_CX, center_y: L.MAP_CY, radius: 10, color: L.BLUE })
     },
 
     onDestroy() {
       this.destroyed = true
       this.stopGps()
+      if (this.renderTimer) clearTimeout(this.renderTimer)
+      this.renderTimer = null
+      try { this.cache && this.cache.clear() } catch (e) { /* ignore */ }
+      this.cache = null
       if (this.state.awakeTimer) clearInterval(this.state.awakeTimer)
       this.state.awakeTimer = null
       try { resetPageBrightTime() } catch (e) { /* ignore */ }
@@ -148,6 +332,7 @@ Page(
           try {
             st.requesting = false
             st.route = r.route
+            st.lastS = null
             if (st.nav) st.nav.reset(r.route)
             else st.nav = createNavigator(r.route, {
               offRouteMeters: 40, offRouteSamples: 3, arriveMeters: 20,
@@ -172,6 +357,7 @@ Page(
     handleState(s) {
       if (!s) return
       const st = this.state
+      st.lastS = s
       if (s.alert) this.vibrate(s.alert)
       if (s.status === 'arrived') {
         this.stopGps()
@@ -192,6 +378,8 @@ Page(
         st.rerouteDelay = REROUTE_MIN_MS
       }
       this.renderNav(s)
+      this.requestTiles()
+      this.scheduleRender()
     },
 
     vibrate(alert) {
@@ -215,7 +403,9 @@ Page(
       const w = this.w
       const type = ARROWS.indexOf(s.step && s.step.type) >= 0 ? s.step.type : 'straight'
       w.arrow.setProperty(hmUI.prop.SRC, 'arrows/' + type + '.png')
+      w.arrowS.setProperty(hmUI.prop.SRC, 'arrows_small/' + type + '.png')
       w.dist.setProperty(hmUI.prop.TEXT, formatDistance(s.distToStep))
+      w.distS.setProperty(hmUI.prop.TEXT, formatDistance(s.distToStep))
       const off = s.status === 'off-route'
       let road = (s.step && s.step.name) || ''
       if (type === 'roundabout' && s.step && s.step.exit) road = 'Exit ' + s.step.exit + (road ? ' - ' + road : '')
@@ -223,11 +413,14 @@ Page(
       else if (s.approaching) road = 'Head to the route'
       w.road.setProperty(hmUI.prop.TEXT, road)
       w.road.setProperty(hmUI.prop.COLOR, off ? L.RED : L.GREY)
+      w.roadS.setProperty(hmUI.prop.TEXT, road)
+      w.roadS.setProperty(hmUI.prop.COLOR, off ? L.RED : L.GREY)
       const route = this.state.route
       const total = route && route.distance > 0 ? route.distance : 0
       const eta = total ? route.duration * Math.min(1, s.distRemaining / total) : 0
       w.remain.setProperty(hmUI.prop.TEXT, formatDistance(s.distRemaining))
       w.eta.setProperty(hmUI.prop.TEXT, formatDuration(eta))
+      w.remainS.setProperty(hmUI.prop.TEXT, formatDistance(s.distRemaining) + ' \u00b7 ' + formatDuration(eta))
     },
 
     setPhase(phase, message) {
@@ -235,7 +428,7 @@ Page(
       this.state.phase = phase
       const nav = phase === 'navigating'
       const vis = (widget, v) => widget.setProperty(hmUI.prop.VISIBLE, v)
-      ;[w.arrow, w.dist, w.road, w.line, w.remain, w.eta].forEach((x) => vis(x, nav))
+      this.applyView()
       vis(w.status, !nav)
       vis(w.retry, phase === 'error')
       if (phase === 'gps') w.status.setProperty(hmUI.prop.TEXT, 'Waiting for GPS...')

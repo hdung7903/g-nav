@@ -16,6 +16,7 @@ export const MANEUVER = {
 export const METHOD = {
   GET_ROUTE: 'GET_ROUTE',
   GET_DESTINATION: 'GET_DESTINATION',
+  GET_MAP_CONFIG: 'GET_MAP_CONFIG',
 }
 
 export const ERROR = {

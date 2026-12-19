@@ -1,0 +1,210 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { project, unproject, tileUrl, TILE } from '../shared/mercator.js'
+import { visibleTiles, corridorTiles, createTileCache } from '../shared/tile-plan.js'
+
+test('project known values', () => {
+  assert.equal(TILE, 256)
+  const c = project(0, 0, 0)
+  assert.ok(Math.abs(c.x - 128) < 1e-9 && Math.abs(c.y - 128) < 1e-9)
+  const h = project(21.0285, 105.8542, 16)
+  assert.equal(Math.floor(h.x / 256), 52038)
+  assert.equal(Math.floor(h.y / 256), 28850)
+  const n = Math.pow(2, 16)
+  assert.ok(Math.abs(h.x / 256 - ((105.8542 + 180) / 360) * n) < 1e-6)
+})
+
+test('project/unproject round trip and clamping', () => {
+  for (const [lat, lon, z] of [[21.0285, 105.8542, 16], [-33.9, 151.2, 15], [48, 11, 17], [0, -179.9, 3]]) {
+    const p = project(lat, lon, z)
+    const u = unproject(p.x, p.y, z)
+    assert.ok(Math.abs(u.lat - lat) < 1e-9)
+    assert.ok(Math.abs(u.lon - lon) < 1e-9)
+  }
+  const p = project(90, 0, 2)
+  assert.ok(p.y >= 0 && Number.isFinite(p.y))
+  assert.ok(Math.abs(unproject(p.x, p.y, 2).lat - 85.0511) < 1e-6)
+  assert.ok(Math.abs(unproject(...Object.values(project(-90, 0, 2)), 2).lat + 85.0511) < 1e-6)
+})
+
+test('tileUrl', () => {
+  assert.equal(tileUrl('https://t/{z}/{x}/{y}.png', 16, 5, 6), 'https://t/16/5/6.png')
+  assert.equal(tileUrl('https://{s}.t/{z}/{x}/{y}{r}.png', 3, 1, 2, ['a', 'b', 'c']), 'https://a.t/3/1/2.png')
+  assert.equal(tileUrl('https://{s}.t/{z}/{x}/{y}.png', 3, 1, 1, ['a', 'b', 'c']), 'https://c.t/3/1/1.png')
+  assert.equal(tileUrl('https://t/{z}/{x}/{y}.png?k=1', 1, 0, 1, ['a']), 'https://t/1/0/1.png?k=1')
+})
+
+test('visibleTiles covers the screen with correct offsets', () => {
+  const z = 16
+  const center = project(21.0285, 105.8542, z)
+  const view = { w: 390, h: 450, cx: 195, cy: 260 }
+  const tiles = visibleTiles(center, view, z)
+  // every screen pixel covered exactly once
+  const cover = new Uint8Array(view.w * view.h)
+  for (const t of tiles) {
+    assert.equal(t.key, `${z}/${t.x}/${t.y}`)
+    // sx/sy consistent with global coords
+    assert.equal(t.sx, Math.round(view.cx + t.x * 256 - center.x))
+    assert.equal(t.sy, Math.round(view.cy + t.y * 256 - center.y))
+    for (let y = Math.max(0, t.sy); y < Math.min(view.h, t.sy + 256); y++) {
+      for (let x = Math.max(0, t.sx); x < Math.min(view.w, t.sx + 256); x++) cover[y * view.w + x]++
+    }
+  }
+  assert.ok(cover.every((v) => v === 1))
+  assert.equal(tiles[0].x, Math.floor(center.x / 256)) // nearest first: the tile under the user
+  assert.equal(tiles[0].y, Math.floor(center.y / 256))
+  assert.ok(visibleTiles(center, view, z, 1).length > tiles.length)
+  assert.equal(new Set(tiles.map((t) => t.key)).size, tiles.length)
+})
+
+test('visibleTiles wraps x and skips out-of-range y', () => {
+  const z = 2
+  const tiles = visibleTiles({ x: 5, y: 5 }, { w: 390, h: 450, cx: 195, cy: 260 }, z)
+  assert.ok(tiles.every((t) => t.x >= 0 && t.x < 4 && t.y >= 0 && t.y < 4))
+  assert.ok(tiles.some((t) => t.sx < 0 && t.x === 3)) // wrapped from -1
+})
+
+test('corridorTiles has no gaps along a long diagonal', () => {
+  const z = 16
+  const pts = [[21.0, 105.8], [21.2, 106.1]]
+  const t = corridorTiles(pts, z, 0, 0, 5000)
+  assert.ok(t.length > 60)
+  for (let i = 1; i < t.length; i++) {
+    assert.ok(Math.abs(t[i].x - t[i - 1].x) <= 1 && Math.abs(t[i].y - t[i - 1].y) <= 1, `gap at ${i}`)
+  }
+  assert.equal(new Set(t.map((x) => x.key)).size, t.length)
+  const s = project(21.0, 105.8, z)
+  assert.equal(t[0].x, Math.floor(s.x / 256))
+})
+
+test('corridorTiles fromIndex, buffer ring and maxTiles', () => {
+  const z = 16
+  const pts = [[21.0, 105.8], [21.0, 105.85], [21.0, 105.9]]
+  const all = corridorTiles(pts, z, 0, 0, 5000)
+  const from1 = corridorTiles(pts, z, 1, 0, 5000)
+  assert.ok(from1.length < all.length)
+  const p1 = project(21.0, 105.85, z)
+  assert.equal(from1[0].x, Math.floor(p1.x / 256))
+  const ring = corridorTiles(pts, z, 0, 1, 5000)
+  assert.ok(ring.length > all.length * 2)
+  assert.deepEqual(ring.slice(0, all.length), all) // route tiles first, in order
+  assert.equal(corridorTiles(pts, z, 0, 1, 10).length, 10)
+  assert.equal(corridorTiles(pts, z, 0, 0, 7).length, 7)
+  // y out of range skipped
+  assert.ok(corridorTiles([[85.05, 0]], 1, 0, 1).every((t) => t.y >= 0 && t.y < 2))
+})
+
+// ---- cache ----
+const tl = (n) => ({ z: 1, x: n, y: 0, key: `1/${n}/0` })
+const tick = () => new Promise((r) => setImmediate(r))
+
+function harness(over = {}) {
+  const h = { calls: [], pending: new Map(), removed: [], ready: [], timers: [], clock: 0 }
+  h.cache = createTileCache({
+    capacity: 4,
+    download: (t) => new Promise((res, rej) => { h.calls.push(t.key); h.pending.set(t.key, { res, rej }) }),
+    remove: (p) => h.removed.push(p),
+    onReady: (t, p) => h.ready.push([t.key, p]),
+    setTimeout: (fn, ms) => { h.timers.push({ fn, ms }); return h.timers.length },
+    now: () => h.clock,
+    ...over,
+  })
+  return h
+}
+
+test('cache: one at a time, in order, dedupes in-flight', async () => {
+  const h = harness()
+  h.cache.want([tl(1), tl(2), tl(3)])
+  assert.deepEqual(h.calls, ['1/1/0'])
+  h.cache.want([tl(1), tl(2), tl(3)]) // dedupe in-flight
+  assert.deepEqual(h.calls, ['1/1/0'])
+  h.pending.get('1/1/0').res('p1')
+  await tick()
+  assert.deepEqual(h.calls, ['1/1/0', '1/2/0'])
+  assert.deepEqual(h.ready, [['1/1/0', 'p1']])
+  assert.equal(h.cache.get('1/1/0'), 'p1')
+  assert.equal(h.cache.get('1/9/0'), undefined)
+})
+
+test('cache: want() reprioritises pending queue', async () => {
+  const h = harness()
+  h.cache.want([tl(1), tl(2), tl(3)])
+  h.cache.want([tl(3), tl(2)])
+  h.pending.get('1/1/0').res('p1')
+  await tick()
+  assert.deepEqual(h.calls, ['1/1/0', '1/3/0'])
+  h.pending.get('1/3/0').res('p3')
+  await tick()
+  assert.deepEqual(h.calls, ['1/1/0', '1/3/0', '1/2/0'])
+  h.cache.want([tl(1), tl(3)]) // cached: nothing new
+  assert.equal(h.calls.length, 3)
+})
+
+test('cache: LRU eviction removes only least recently wanted', async () => {
+  const h = harness()
+  for (let i = 1; i <= 4; i++) {
+    h.cache.want([tl(i)])
+    h.pending.get(`1/${i}/0`).res('p' + i)
+    await tick()
+  }
+  assert.deepEqual(h.removed, [])
+  h.cache.want([tl(1), tl(5)]) // touches 1; wants 5
+  h.pending.get('1/5/0').res('p5')
+  await tick()
+  assert.deepEqual(h.removed, ['p2'])
+  assert.equal(h.cache.get('1/2/0'), undefined)
+  assert.equal(h.cache.get('1/1/0'), 'p1')
+})
+
+test('cache: retries twice with backoff then gives up', async () => {
+  const h = harness()
+  h.cache.want([tl(1), tl(2)])
+  h.pending.get('1/1/0').rej(new Error('x'))
+  await tick()
+  assert.deepEqual(h.timers.map((t) => t.ms), [2000])
+  assert.deepEqual(h.calls, ['1/1/0', '1/2/0']) // moves on while waiting
+  h.pending.get('1/2/0').res('p2')
+  await tick()
+  h.timers[0].fn()
+  assert.equal(h.calls.at(-1), '1/1/0')
+  h.pending.get('1/1/0').rej(new Error('x'))
+  await tick()
+  assert.equal(h.timers[1].ms, 5000)
+  h.timers[1].fn()
+  assert.equal(h.calls.length, 4)
+  h.pending.get('1/1/0').rej(new Error('x'))
+  await tick()
+  assert.equal(h.timers.length, 2) // gave up
+  assert.equal(h.calls.length, 4)
+  assert.deepEqual(h.ready.map((r) => r[0]), ['1/2/0'])
+})
+
+test('cache: no retry when no longer wanted', async () => {
+  const h = harness()
+  h.cache.want([tl(1)])
+  h.pending.get('1/1/0').rej(new Error('x'))
+  await tick()
+  h.cache.want([tl(2)])
+  h.timers[0].fn()
+  assert.deepEqual(h.calls, ['1/1/0', '1/2/0'])
+})
+
+test('cache: clear removes files and ignores late results', async () => {
+  const h = harness()
+  h.cache.want([tl(1)])
+  h.pending.get('1/1/0').res('p1')
+  await tick()
+  h.cache.want([tl(2), tl(3)])
+  h.cache.clear()
+  assert.deepEqual(h.removed, ['p1'])
+  assert.equal(h.cache.get('1/1/0'), undefined)
+  h.pending.get('1/2/0').res('late')
+  await tick()
+  assert.deepEqual(h.removed, ['p1', 'late'])
+  assert.deepEqual(h.ready.map((r) => r[0]), ['1/1/0'])
+  assert.equal(h.calls.length, 2) // queue cancelled
+  assert.equal(h.cache.get('1/2/0'), undefined)
+  // usable again
+  h.cache.want([tl(7)])
+  assert.equal(h.calls.at(-1), '1/7/0')
+})

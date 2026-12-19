@@ -37,3 +37,36 @@ export const RETRY = {
   x: 95, y: 310, w: 200, h: 72, radius: 36, text_size: 34, text: 'Retry',
   normal_color: 0x1b5e20, press_color: 0x0b3d12, color: WHITE,
 }
+
+// ---- map view ----
+export const MAP_CX = 195
+export const MAP_CY = 260
+export const TOP_H = 110
+export const BOT_Y = 400
+export const BAND = 0x101418
+export const ROUTE = 0x00c853
+export const BLUE = 0x2979ff
+export const DEST = 0xff1744
+export const TILE_SIZE = 256
+export const TILE_POOL = 12
+export const TILE = { x: -300, y: -300, w: TILE_SIZE, h: TILE_SIZE, auto_scale: false }
+export const MAP_CANVAS = { x: 0, y: 0, w: W, h: H }
+export const TOP_BG = { x: 0, y: 0, w: W, h: TOP_H, color: BAND }
+export const BOT_BG = { x: 0, y: BOT_Y, w: W, h: H - BOT_Y, color: BAND }
+export const ARROW_S = { x: 8, y: 7, w: 96, h: 96, src: 'arrows_small/depart.png', auto_scale: false }
+export const DIST_S = {
+  x: 112, y: 6, w: 270, h: 54, color: WHITE, text_size: 44,
+  align_h: hmUI.align.LEFT, align_v: hmUI.align.CENTER_V, text: '',
+}
+export const ROAD_S = {
+  x: 112, y: 60, w: 270, h: 46, color: GREY, text_size: 26,
+  align_h: hmUI.align.LEFT, align_v: hmUI.align.CENTER_V, text: '',
+}
+export const REMAIN_S = {
+  x: 10, y: BOT_Y, w: 370, h: 32, color: WHITE, text_size: 28,
+  align_h: hmUI.align.CENTER_H, align_v: hmUI.align.CENTER_V, text: '',
+}
+export const ATTR_S = {
+  x: 10, y: BOT_Y + 32, w: 370, h: 18, color: 0x808080, text_size: 14,
+  align_h: hmUI.align.CENTER_H, align_v: hmUI.align.CENTER_V, text: '',
+}

@@ -260,6 +260,7 @@ export function createNavigator(initialRoute, options) {
       status: status,
       step: arrived ? { type: 'arrive', name: step.type === 'arrive' ? step.name : '' } : step,
       stepIndex: stepIndex,
+      segIndex: Math.max(0, lastSeg), // read-only: route segment the user is currently on (for map prefetch)
       distToStep: arrived ? 0 : Math.max(0, stepDist(stepIndex) - progress) + approachDist,
       distRemaining: arrived ? 0 : Math.max(0, total - progress) + approachDist,
       offRouteDistance: offDist,
