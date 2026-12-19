@@ -31,3 +31,4 @@ Trên iPhone: bật **Developer Mode** trong app Zepp (Profile -> Settings -> Ab
 - Giữ màn hình luôn sáng nên tốn pin; chưa có dẫn đường bằng giọng nói, chỉ rung.
 - Phông chữ đồng hồ có thể không hiển thị đầy đủ tên đường có dấu/ký tự đặc biệt.
 - Chưa kiểm thử trên đồng hồ thật khi viết scaffold này.
+- Quyền riêng tư: vị trí GPS của đồng hồ được gửi tới `routing.openstreetmap.de` mỗi khi tính tuyến/tính lại tuyến (tối đa 20 giây một lần), và được gửi kèm làm gợi ý vị trí khi tìm kiếm tới `photon.komoot.io`.
