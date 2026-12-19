@@ -395,14 +395,59 @@ test('approach: diverging path ends as off-route exactly once', () => {
   assert.equal(s.approaching, false)
 })
 
-test('approach: drags on longer than approachMaxFixes -> off-route', () => {
-  const nav = createNavigator(northRoute(1000), { approachMaxFixes: 10 })
+test('approach: stationary indoors 60 m off -> one approach-timeout after ~120 s, no off-route', () => {
+  const nav = createNavigator(northRoute(1000))
   const alerts = []
   let s
-  for (let i = 0; i < 14; i++) { s = nav.update(at(60, i * 5)); alerts.push(s.alert) }
-  assert.equal(alerts.filter((a) => a === 'off-route').length, 1)
-  assert.equal(alerts.indexOf('off-route'), 10)
+  let firedAt = -1
+  for (let t = 0; t <= 300; t++) {
+    s = nav.update({ ...at(60, 500), time: t * 1000 })
+    if (s.alert) { alerts.push(s.alert); if (firedAt < 0) firedAt = t }
+  }
+  assert.deepEqual(alerts, ['approach-timeout'])
+  assert.ok(firedAt >= 119 && firedAt <= 121, 'firedAt=' + firedAt)
   assert.equal(s.status, 'off-route')
+  assert.equal(s.approaching, false)
+})
+
+test('approach: slow walk-in from 200 m at 1.4 m/s never times out and joins the route', () => {
+  const nav = createNavigator(northRoute(1000))
+  const alerts = []
+  let s
+  let t = 0
+  for (let x = 200; x > 30; x -= 1.4, t++) {
+    s = nav.update({ ...at(x, 500), time: t * 1000 })
+    if (s.alert) alerts.push(s.alert)
+    if (!s.approaching) break
+  }
+  assert.ok(t > 100, 'walk lasted ' + t + ' s')
+  assert.deepEqual(alerts, [])
+  assert.equal(s.approaching, false)
+  assert.equal(s.status, 'navigating')
+})
+
+test('approach: arrival at route.dest 50 m off the road end', () => {
+  const r = northRoute(1000)
+  r.dest = { name: 'D', lat: at(50, 1000).lat, lon: at(50, 1000).lon }
+  const nav = createNavigator(r)
+  let s
+  let t = 0
+  for (let y = 0; y <= 960; y += 20) s = nav.update({ ...at(65, y), time: (t++) * 1000 })
+  assert.equal(s.approaching, true)
+  s = nav.update({ ...at(65, 1000), time: (t++) * 1000 })
+  assert.equal(s.status, 'arrived')
+  assert.equal(s.alert, 'arrived')
+})
+
+test('U-turn of 120 m after now re-arms now but not prepare', () => {
+  const nav = createNavigator(lRoute())
+  const alerts = []
+  const go = (y) => { const s = nav.update(at(0, y)); if (s.alert) alerts.push(s.alert) }
+  for (let y = 0; y <= 275; y += 5) go(y)
+  assert.deepEqual(alerts, ['prepare', 'now'])
+  for (let y = 270; y >= 180; y -= 5) go(y) // 120 m before the turn, < prepareMeters
+  for (let y = 185; y <= 275; y += 5) go(y)
+  assert.deepEqual(alerts, ['prepare', 'now', 'now'])
 })
 
 test('approach exit on a loop route snaps near the start, not the end', () => {

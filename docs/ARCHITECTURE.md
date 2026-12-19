@@ -72,7 +72,8 @@ const nav = createNavigator(route, {
   prepareMeters: 150,   // alert "prepare" once when crossing this distance to next step
   nowMeters: 30,        // alert "now" once when crossing this distance to next step
   offRouteExitMeters: 24, // hysteresis: leave off-route only below this (default offRouteMeters*0.6)
-  approachMaxFixes: 90,   // approach not joined after N fixes -> off-route (reroute)
+  approachTimeoutMs: 120000, // approach with no >=10 m progress toward the route for this long -> off-route, alert "approach-timeout" (fix.time ms, default Date.now())
+  nowRearmMeters: 60,     // re-arm "now" once distToStep > nowMeters + this
   approachDivergeMeters: 50, // approach distance to route grew this much over its minimum -> off-route
 })
 const state = nav.update({ lat, lon, accuracy })   // call on every GPS fix

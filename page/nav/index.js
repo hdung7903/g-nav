@@ -8,6 +8,8 @@ import { createNavigator } from '../../shared/nav-engine.js'
 import { formatDistance, formatDuration } from '../../shared/geo.js'
 import { METHOD } from '../../shared/protocol.js'
 import * as L from './index.layout.js'
+import { interpretRouteResponse, ERROR_TEXT } from './route-result.js'
+
 
 const REROUTE_MIN_MS = 20000
 const REROUTE_MAX_MS = 120000 // exponential backoff cap for consecutive failed/repeated reroutes
@@ -15,19 +17,6 @@ const ROUTE_TIMEOUT_MS = 30000
 const KEEP_AWAKE_MS = 600000 // re-armed every 5 min while page is alive
 const ARROWS = ['depart', 'straight', 'slight-left', 'left', 'sharp-left', 'slight-right',
   'right', 'sharp-right', 'uturn', 'roundabout', 'arrive']
-
-const ERROR_TEXT = {
-  NO_DESTINATION: 'Set a destination in the Zepp app',
-  NO_ROUTE: 'No route found',
-  NETWORK: 'No connection (phone)',
-  INTERNAL: 'Route error (phone app)',
-  APP: 'Watch app error',
-}
-
-// Maps an error code returned by the side service ({ ok:false, error }) to display text.
-function errorText(code) {
-  return ERROR_TEXT[code] || 'Error: ' + String(code)
-}
 
 Page(
   BasePage({
@@ -143,7 +132,7 @@ Page(
         st.requesting = false
         st.rerouting = false
         if (reroute && st.nav) return // keep navigating on old route; retry after backoff
-        this.setPhase('error', text)
+        try { this.setPhase('error', text) } catch (e) { console.log('ZNav setPhase error: ' + (e && e.message)) }
       }
       this.request(
         { method: METHOD.GET_ROUTE, params: { from: { lat: st.fix.lat, lon: st.fix.lon } } },
@@ -151,15 +140,16 @@ Page(
       ).then(
         (res) => {
           if (this.destroyed) return
-          if (!res || !res.ok || !res.route) {
-            fail(errorText((res && res.error) || 'UNKNOWN'))
+          const r = interpretRouteResponse(res)
+          if (r.error) {
+            fail(r.error)
             return
           }
           try {
             st.requesting = false
-            st.route = res.route
-            if (st.nav) st.nav.reset(res.route)
-            else st.nav = createNavigator(res.route, {
+            st.route = r.route
+            if (st.nav) st.nav.reset(r.route)
+            else st.nav = createNavigator(r.route, {
               offRouteMeters: 40, offRouteSamples: 3, arriveMeters: 20,
               prepareMeters: 150, nowMeters: 30,
             })
@@ -196,7 +186,9 @@ Page(
           st.rerouteDelay = Math.min(st.rerouteDelay * 2, REROUTE_MAX_MS)
           this.fetchRoute(true)
         }
-      } else if (s.status === 'navigating') {
+      } else if (s.status === 'navigating' && !s.approaching) {
+        // Reset backoff only once actually on the route; a reroute puts the engine back into
+        // the approach phase, and resetting there would recreate the reroute loop.
         st.rerouteDelay = REROUTE_MIN_MS
       }
       this.renderNav(s)
@@ -208,6 +200,7 @@ Page(
         now: VIBRATOR_SCENE_NOTIFICATION,
         'off-route': VIBRATOR_SCENE_DURATION,
         arrived: VIBRATOR_SCENE_STRONG_REMINDER,
+        // 'approach-timeout' intentionally silent: reroute without buzzing the user
       }
       const mode = modes[alert]
       if (mode === undefined || !this.vibrator) return

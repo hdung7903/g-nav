@@ -93,20 +93,35 @@ const NEAREST_WINDOW = 2000 // points; only bounds the "nearest" fallback
 const NEAR_SQ = 2e-5 * 2e-5 // ~2 m in degrees^2
 
 // Fallback when step geometries are unavailable: scanning forward from the previous
-// manoeuvre, take the FIRST point within ~2 m (manoeuvre locations lie on the full
-// geometry, and forward order keeps loop routes correct). Only if none matches, use the
-// nearest point within a bounded window so a distant revisit can't be chosen.
-function searchForward(full, loc, from) {
+// manoeuvre, collect points within ~2 m of the manoeuvre location. On self-crossing routes
+// several passes match; pick the one whose along-route distance best fits OSRM's cumulative
+// step distance (`expected`), else the first. If nothing is within 2 m, use the nearest
+// point within a bounded window so a distant revisit can't be chosen.
+function searchForward(full, loc, from, cum, expected) {
   const start = Math.min(from, full.length - 1)
   const nearestEnd = Math.min(full.length, start + NEAREST_WINDOW)
+  const useDist = cum && Number.isFinite(expected)
   let best = Infinity
   let idx = start
+  let match = -1
+  let matchErr = Infinity
   for (let i = start; i < full.length; i++) {
     const d = sqDist(full[i], loc)
-    if (d <= NEAR_SQ) return i
+    if (d <= NEAR_SQ) {
+      if (!useDist) return i
+      const err = Math.abs(cum[i] - expected)
+      if (err < matchErr) { matchErr = err; match = i }
+    }
     if (i < nearestEnd && d < best) { best = d; idx = i }
   }
-  return idx
+  return match >= 0 ? match : idx
+}
+
+// Cumulative along-route distance in metres (equirectangular approximation).
+function cumulative(full) {
+  const cum = [0]
+  for (let i = 1; i < full.length; i++) cum.push(cum[i - 1] + Math.sqrt(sqDist(full[i - 1], full[i])) * 111320)
+  return cum
 }
 
 // opts: { tolerance=5, maxPoints=600 }
@@ -137,7 +152,11 @@ export function convertRoute(osrm, dest, profile, opts = {}) {
 
   const mapped = []
   let prev = 0
+  const cum = starts ? null : cumulative(full)
+  let expected = 0 // OSRM cumulative distance at the start of step k
   rawSteps.forEach((s, k) => {
+    const stepStart = expected
+    expected += typeof s.distance === 'number' ? s.distance : NaN
     const mm = mapManeuver(s.maneuver || {})
     if (!mm) return
     let idx
@@ -147,7 +166,7 @@ export function convertRoute(osrm, dest, profile, opts = {}) {
     else {
       const l = s.maneuver && s.maneuver.location
       if (!l) return
-      idx = searchForward(full, [l[1], l[0]], prev)
+      idx = searchForward(full, [l[1], l[0]], prev, cum, stepStart)
     }
     idx = Math.max(prev, Math.min(idx, full.length - 1))
     prev = idx
