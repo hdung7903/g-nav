@@ -173,7 +173,9 @@ response `{ ok: true, map: { urlTemplate, subdomains, zoom, attribution } }`
 - Want list = `planWant(visible, corridor, 48)` (≤ capacity − 4); cache protects every wanted tile; `pause()`
   during GET_ROUTE.
 - GET_MAP_CONFIG retried (10 s, 30 s, then 60 s) and re-requested after each new route; cache recreated if config changed.
-- API keys never leave the phone: custom templates are redacted (`?{znavq}`, long path tokens → `{znavp}`); the side
-  service wraps `this.download` (used by the ZML file-pipeline side plugin) to restore them, only for the configured host.
-- Custom `{s}` → subdomains a–c, none if `{s}` absent; tile.openstreetmap.org / tile.osm.org blocked (`OSM_TILE_POLICY`).
+- API keys never leave the phone: GET_MAP_CONFIG is opaque for every provider (`urlTemplate`
+  `https://tiles.znav.invalid/{z}/{x}/{y}.png`, `subdomains: []`). The side service wraps `this.download` (used by the
+  ZML file-pipeline plugin), strictly parses that URL, range-checks z/x/y, and rebuilds the real URL from the current
+  settings (`{s}` → `(x+y)%n`). Other `znav.invalid` URLs are rejected (throw -> failed transfer); unrelated URLs pass through.
+- Custom `{s}` → phone-side subdomains a–c (only as a leading host label); tile.openstreetmap.{org,fr,de} / tile.osm.org (and subdomains) blocked (`OSM_TILE_POLICY`).
 - `map.warning` shown on watch (10 s) and `mapWarning` in settings. Stale `zml-download-*` files removed at startup.

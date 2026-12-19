@@ -2,7 +2,7 @@ import { BaseSideService } from '@zeppos/zml/base-side'
 import { sidePlugin } from '@zeppos/zml/file-pipeline/side'
 import { geocode } from './geocode.js'
 import { createHandler } from './handler.js'
-import { mapWarning, restoreFromSettings } from './lib/map-config.js'
+import { mapWarning, wrapDownload } from './lib/map-config.js'
 
 const handler = createHandler({ getItem: (k) => settings.settingsStorage.getItem(k) })
 
@@ -45,11 +45,11 @@ AppSideService(
   BaseSideService({
     onInit() {
       syncMapWarning()
-      // The file pipeline calls this.download(url) with the URL the watch sent. The watch only
-      // knows the redacted template; put the secret query/path back here, phone-side.
-      const orig = this.download
-      if (typeof orig === 'function') {
-        this.download = (url, opts) => orig.call(this, restoreFromSettings(mapSettings(), url), opts)
+      // The watch only knows an opaque tile URL; rebuild the real one (with any key) here.
+      if (typeof this.download !== 'function') {
+        console.log('[znav] this.download is not a function: ZML file pipeline layout changed; map tiles will not load')
+      } else {
+        this.download = wrapDownload(this.download, mapSettings)
       }
     },
 

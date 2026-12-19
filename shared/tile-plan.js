@@ -120,6 +120,8 @@ export function createTileCache(opts) {
   let stamp = 0
   let gen = 0
   let paused = false
+  let busy = 0 // downloads actually in flight (survives clear(): the transfer can't be aborted)
+  let idleWaiters = []
 
   function evict() {
     while (entries.size > capacity) {
@@ -144,17 +146,28 @@ export function createTileCache(opts) {
     }
   }
 
+  function settled() {
+    busy--
+    if (busy > 0) return
+    const ws = idleWaiters
+    idleWaiters = []
+    for (const w of ws) w()
+  }
+
   function start(tile) {
     const myGen = gen
     inflight = tile.key
+    busy++
     let p
     try { p = Promise.resolve(download(tile)) } catch (err) { p = Promise.reject(err) }
     p.then(
       (path) => {
         if (myGen !== gen) {
           try { remove(path) } catch (e) { /* ignore */ }
+          settled()
           return
         }
+        settled()
         inflight = null
         failures.delete(tile.key)
         entries.set(tile.key, { tile, path, stamp: ++stamp })
@@ -166,6 +179,7 @@ export function createTileCache(opts) {
         pump()
       },
       () => {
+        settled()
         if (myGen !== gen) return
         inflight = null
         const f = failures.get(tile.key) || { count: 0, until: 0, timer: null }
@@ -223,6 +237,11 @@ export function createTileCache(opts) {
       if (!paused) return
       paused = false
       pump()
+    },
+    // Resolves when no download is in flight (immediately if idle), even after clear().
+    whenIdle() {
+      if (busy === 0) return Promise.resolve()
+      return new Promise((resolve) => { idleWaiters.push(resolve) })
     },
     get(key) {
       const e = entries.get(key)

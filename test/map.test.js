@@ -308,3 +308,33 @@ test('cache: pause holds new downloads, resume restarts in order', async () => {
   h.cache.resume() // idempotent
   assert.equal(h.calls.length, 2)
 })
+
+test('cache: whenIdle resolves immediately when idle, and after in-flight settles (even after clear)', async () => {
+  const h = harness()
+  await h.cache.whenIdle()
+  h.cache.want([tl(1)])
+  let idle = false
+  h.cache.whenIdle().then(() => { idle = true })
+  await tick()
+  assert.equal(idle, false)
+  h.cache.clear() // cancels bookkeeping but the transfer is still running
+  let idle2 = false
+  h.cache.whenIdle().then(() => { idle2 = true })
+  await tick()
+  assert.equal(idle2, false)
+  h.pending.get('1/1/0').res('late')
+  await tick()
+  assert.equal(idle, true)
+  assert.equal(idle2, true)
+  assert.deepEqual(h.removed, ['late'])
+})
+
+test('cache: whenIdle resolves after a failed download', async () => {
+  const h = harness()
+  h.cache.want([tl(1)])
+  let idle = false
+  h.cache.whenIdle().then(() => { idle = true })
+  h.pending.get('1/1/0').rej(new Error('x'))
+  await tick()
+  assert.equal(idle, true)
+})

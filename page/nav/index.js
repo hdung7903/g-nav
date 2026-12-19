@@ -12,7 +12,7 @@ import { METHOD } from '../../shared/protocol.js'
 import { project, tileUrl } from '../../shared/mercator.js'
 import { visibleTiles, corridorTiles, createTileCache, planWant } from '../../shared/tile-plan.js'
 import { routeOverlay, toScreen, inRect, assignTiles, diffSlots, slotsFromAssigned, configRetryDelay,
-  mapConfigChanged, isStaleTileFile, warningText } from './map-overlay.js'
+  mapConfigChanged, isStaleTileFile, warningText, overlaySignature } from './map-overlay.js'
 import * as L from './index.layout.js'
 import { interpretRouteResponse, ERROR_TEXT } from './route-result.js'
 
@@ -24,7 +24,8 @@ const CLIP = { x0: 0, y0: L.TOP_H, x1: L.W, y1: L.BOT_Y } // route/markers are k
 const CORRIDOR_MAX = 40
 const CAPACITY = 48
 const WARNING_MS = 10000
-const DOWNLOAD_DIR = 'data://download'
+const TILE_TIMEOUT_MS = 20000
+const DOWNLOAD_DIRS = ['download', 'data://download'] // readdirSync is relative to /data; fall back to the URI form
 
 BasePage.use(pagePlugin)
 
@@ -57,6 +58,10 @@ Page(
     warnTimer: null,
     cfgAttempt: 0,
     cfgPending: false,
+    cacheGen: 0,
+    cacheHold: false,
+    overlaySig: null,
+    routeGen: 0,
     slots: [],
     gps: null,
     gpsCb: null,
@@ -93,14 +98,16 @@ Page(
 
     // Remove tile files left behind by a crashed session.
     cleanupStaleTiles() {
-      try {
-        const names = readdirSync({ path: DOWNLOAD_DIR })
-        if (!Array.isArray(names)) return
-        for (const n of names) {
-          if (!isStaleTileFile(n)) continue
-          try { rmSync({ path: DOWNLOAD_DIR + '/' + n }) } catch (e) { /* ignore */ }
-        }
-      } catch (e) { /* fs API unavailable */ }
+      let names
+      for (const dir of DOWNLOAD_DIRS) {
+        try { names = readdirSync({ path: dir }) } catch (e) { names = undefined }
+        if (Array.isArray(names)) break
+      }
+      if (!Array.isArray(names)) return
+      for (const n of names) {
+        if (!isStaleTileFile(n)) continue
+        try { rmSync({ path: 'data://download/' + n }) } catch (e) { /* ignore */ }
+      }
     },
 
     // ---- map view ----
@@ -108,6 +115,7 @@ Page(
       const w = this.w
       w.tiles = []
       this.slots = []
+      this.overlaySig = null
       for (let i = 0; i < L.TILE_POOL; i++) {
         const t = hmUI.createWidget(hmUI.widget.IMG, { ...L.TILE })
         t.setProperty(hmUI.prop.VISIBLE, false)
@@ -173,19 +181,32 @@ Page(
       this.state.map = next
       this.showAttribution(m.warning || topWarning)
       if (!changed) return
-      if (this.cache) { try { this.cache.clear() } catch (e) { /* ignore */ } }
-      this.cache = createTileCache({
+      const old = this.cache
+      if (old) { try { old.clear() } catch (e) { /* ignore */ } }
+      const myCfg = ++this.cacheGen
+      const cache = createTileCache({
         capacity: CAPACITY,
         download: (t) => {
           const mp = this.state.map
           return this.downloadFile(tileUrl(mp.urlTemplate, t.z, t.x, t.y, mp.subdomains),
-            { convertImage: true, timeout: 60000 })
+            { convertImage: true, timeout: TILE_TIMEOUT_MS })
         },
         remove: (path) => { try { rmSync({ path }) } catch (e) { /* ignore */ } },
         onReady: () => this.scheduleRender(),
       })
-      if (this.state.requesting) this.cache.pause()
-      this.requestTiles()
+      this.cache = cache
+      // Start paused until the old cache's in-flight transfer finished (no overlapping BLE transfers).
+      cache.pause()
+      this.cacheHold = !!old
+      const go = () => {
+        if (this.destroyed || myCfg !== this.cacheGen || this.cache !== cache) return
+        this.cacheHold = false
+        if (!this.state.requesting) cache.resume()
+        this.requestTiles()
+        this.scheduleRender()
+      }
+      if (old) old.whenIdle().then(go, go)
+      else go()
       this.scheduleRender()
     },
 
@@ -209,6 +230,10 @@ Page(
       }, WARNING_MS)
     },
 
+    resumeCache() {
+      if (this.cache && !this.cacheHold) this.cache.resume()
+    },
+
     toggleView() {
       const st = this.state
       if (this.destroyed || st.phase !== 'navigating') return
@@ -230,11 +255,13 @@ Page(
       if (map) {
         w.tiles.forEach((t) => vis(t, false)) // re-shown by renderMap as needed
         this.slots = [] // all hidden now: forget cached slot state
+        this.overlaySig = null
       }
       w.arrowGroup.forEach((x) => vis(x, nav && !map))
       vis(w.canvas, nav)
       if (!map) {
         try { w.canvas.clear() } catch (e) { /* ignore */ }
+        this.overlaySig = null
       }
       if (nav && st.lastS) this.renderNav(st.lastS)
     },
@@ -293,6 +320,11 @@ Page(
       const s = st.lastS
       const pts = st.route.points
       const ov = routeOverlay(pts, proj, center, VIEW, CLIP, { fromIndex: s ? s.segIndex : 0 })
+      const sig = overlaySignature(center, {
+        gen: this.routeGen, segIndex: s ? s.segIndex : 0, stepIndex: s ? s.stepIndex : 0, zoom: z, view: st.view,
+      })
+      if (sig === this.overlaySig) return
+      this.overlaySig = sig
       const cv = w.canvas
       cv.clear()
       cv.setPaint({ color: L.ROUTE, line_width: 8 })
@@ -392,7 +424,7 @@ Page(
       const fail = (text) => {
         st.requesting = false
         st.rerouting = false
-        if (this.cache) this.cache.resume()
+        this.resumeCache()
         if (reroute && st.nav) return // keep navigating on old route; retry after backoff
         try { this.setPhase('error', text) } catch (e) { console.log('ZNav setPhase error: ' + (e && e.message)) }
       }
@@ -409,8 +441,9 @@ Page(
           }
           try {
             st.requesting = false
-            if (this.cache) this.cache.resume()
+            this.resumeCache()
             st.route = r.route
+            this.routeGen++
             st.lastS = null
             if (st.nav) st.nav.reset(r.route)
             else st.nav = createNavigator(r.route, {

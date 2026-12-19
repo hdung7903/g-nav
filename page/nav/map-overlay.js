@@ -115,7 +115,7 @@ export function mapConfigChanged(a, b) {
 
 // Stale tile files left by a crashed session in data://download.
 export function isStaleTileFile(name) {
-  return typeof name === 'string' && /^zml-download-.*\.(png|tga|jpg|jpeg|bin)$/i.test(name)
+  return typeof name === 'string' && /^(converted-)?zml-download-.*\.(png|tga|jpg|jpeg|bin)$/i.test(name)
 }
 
 const WARNING_TEXT = {
@@ -124,4 +124,12 @@ const WARNING_TEXT = {
 }
 export function warningText(code) {
   return typeof code === 'string' && code ? (WARNING_TEXT[code] || 'Map: ' + code) : ''
+}
+
+// Cheap signature of everything the canvas overlay depends on; equal signature -> skip clear+redraw.
+// center: global px {x, y} of the user; gen: route generation; segIndex/stepIndex from nav state.
+export function overlaySignature(center, o) {
+  const g = o || {}
+  return [Math.round(center.x), Math.round(center.y), g.gen | 0, g.segIndex | 0, g.stepIndex | 0,
+    g.zoom | 0, g.view || ''].join('|')
 }

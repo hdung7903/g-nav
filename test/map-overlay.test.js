@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { diffSlots, slotsFromAssigned, configRetryDelay, mapConfigChanged, isStaleTileFile, warningText,
-  clipSegment, toScreen, routeOverlay, assignTiles, inRect } from '../page/nav/map-overlay.js'
+  clipSegment, toScreen, overlaySignature, routeOverlay, assignTiles, inRect } from '../page/nav/map-overlay.js'
 
 const rect = { x0: 0, y0: 0, x1: 100, y1: 100 }
 const project = (lat, lon) => ({ x: lon, y: lat }) // identity "projection"
@@ -80,8 +80,21 @@ test('mapConfigChanged / isStaleTileFile / warningText', () => {
   assert.equal(mapConfigChanged(m, { ...m, subdomains: ['a'] }), true)
   assert.equal(mapConfigChanged(null, m), true)
   assert.ok(isStaleTileFile('zml-download-123.png') && isStaleTileFile('zml-download-x.tga'))
+  assert.ok(isStaleTileFile('converted-zml-download-123.png') && !isStaleTileFile('converted-other.png'))
   assert.ok(!isStaleTileFile('other.png') && !isStaleTileFile('zml-download-1.txt') && !isStaleTileFile(null))
   assert.match(warningText('BAD_CUSTOM_URL'), /invalid/)
   assert.match(warningText('OSM_TILE_POLICY'), /OSM/)
   assert.equal(warningText(undefined), '')
+})
+
+test('overlaySignature: equal for sub-pixel moves, differs on real changes', () => {
+  const base = { gen: 1, segIndex: 3, stepIndex: 2, zoom: 16, view: 'map' }
+  const sig = overlaySignature({ x: 100.2, y: 200.4 }, base)
+  assert.equal(overlaySignature({ x: 99.8, y: 200.1 }, base), sig)
+  assert.notEqual(overlaySignature({ x: 101.2, y: 200.4 }, base), sig)
+  assert.notEqual(overlaySignature({ x: 100.2, y: 200.4 }, { ...base, gen: 2 }), sig)
+  assert.notEqual(overlaySignature({ x: 100.2, y: 200.4 }, { ...base, segIndex: 4 }), sig)
+  assert.notEqual(overlaySignature({ x: 100.2, y: 200.4 }, { ...base, stepIndex: 3 }), sig)
+  assert.notEqual(overlaySignature({ x: 100.2, y: 200.4 }, { ...base, zoom: 17 }), sig)
+  assert.notEqual(overlaySignature({ x: 100.2, y: 200.4 }, { ...base, view: 'arrow' }), sig)
 })

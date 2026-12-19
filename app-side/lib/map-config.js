@@ -22,94 +22,72 @@ export function clampZoom(v) {
 }
 
 const TILE_TOKENS = /\{[zxysr]\}/
-const KEY_SEGMENT = /^[A-Za-z0-9_-]{20,}$/
+export const OPAQUE_URL_TEMPLATE = 'https://tiles.znav.invalid/{z}/{x}/{y}.png'
+const OPAQUE_RE = /^https:\/\/tiles\.znav\.invalid\/(\d{1,2})\/(\d{1,7})\/(\d{1,7})\.png$/
+const CUSTOM_SUBS = ['a', 'b', 'c']
+const HOST_RE = /^(\{s\}\.)?[a-z0-9-]+(\.[a-z0-9-]+)*\.?(:\d{1,5})?$/i
 
-function parseHost(u) {
-  const m = /^https:\/\/([^/?#\s]+)/i.exec(u)
-  return m ? m[1].toLowerCase().replace(/:\d+$/, '').replace(/^[^@]*@/, '') : ''
+// Authority = text after "https://" up to the first of / ? # \ (lowercase).
+function authorityOf(s) {
+  const m = /^https:\/\/([^/?#\\]*)/i.exec(s)
+  return m ? m[1].toLowerCase() : ''
 }
 
-// tile.openstreetmap.org, *.tile.openstreetmap.org, tile.osm.org forbid app use.
+function hostOf(authority) {
+  return authority.replace(/:\d*$/, '').replace(/\.+$/, '')
+}
+
+// tile.openstreetmap.{org,fr,de}, tile.osm.org and their subdomains forbid app use.
+const OSM_RE = /(^|\.)tile\.(openstreetmap\.(org|fr|de)|osm\.org)$/
 export function isOsmTileHost(u) {
-  const h = parseHost(typeof u === 'string' ? u.trim() : '')
-  return /(^|\.)tile\.openstreetmap\.org$/.test(h) || /(^|\.)tile\.osm\.org$/.test(h)
+  const s = typeof u === 'string' ? u.trim() : ''
+  const auth = authorityOf(s)
+  // Check both sides of any "@" so userinfo tricks cannot hide the real host.
+  return auth.split('@').some((part) => OSM_RE.test(hostOf(part)))
 }
 
 export function isValidCustomUrl(u) {
   if (typeof u !== 'string') return false
   const s = u.trim()
-  if (!(/^https:\/\//i.test(s) && s.includes('{z}') && s.includes('{x}') && s.includes('{y}'))) return false
-  // Tile tokens inside the query would be lost by redaction (the watch cannot expand them there).
-  const q = s.indexOf('?')
-  if (q >= 0 && TILE_TOKENS.test(s.slice(q))) return false
+  if (!/^https:\/\//i.test(s) || /[\\\s]/.test(s) || s.includes('#')) return false
+  const auth = authorityOf(s)
+  if (!auth || auth.includes('@') || !HOST_RE.test(auth)) return false
+  // {s} only as a leading label, followed by >= 2 more labels.
+  if (auth.startsWith('{s}.') && hostOf(auth.slice(4)).split('.').length < 2) return false
+  const rest = s.slice('https://'.length + auth.length)
+  const qi = rest.indexOf('?')
+  const path = qi >= 0 ? rest.slice(0, qi) : rest
+  const query = qi >= 0 ? rest.slice(qi) : ''
+  if (!path.startsWith('/') || !path.includes('{z}') || !path.includes('{x}') || !path.includes('{y}')) return false
+  if (TILE_TOKENS.test(query)) return false
   return true
 }
 
-// Redaction: the watch must never see secrets. The query string becomes `?{znavq}` and any
-// path segment that looks like a key (>= 20 alnum chars) becomes `{znavp}`. The originals are
-// kept phone-side in `secret` and put back by restoreUrl() just before the download.
-export function redactTemplate(tpl) {
-  const s = tpl.trim().replace(/#.*$/, '')
-  const qi = s.indexOf('?')
-  const base = qi >= 0 ? s.slice(0, qi) : s
-  const q = qi >= 0 ? s.slice(qi + 1) : ''
-  const m = /^(https:\/\/[^/]*)(.*)$/i.exec(base)
-  const origin = m[1]
-  const p = []
-  const path = m[2]
-    .split('/')
-    .map((seg) => {
-      if (KEY_SEGMENT.test(seg)) {
-        p.push(seg)
-        return '{znavp}'
-      }
-      return seg
-    })
-    .join('/')
-  return {
-    template: origin + path + (q ? '?{znavq}' : ''),
-    secret: { host: parseHost(base), q, p },
-  }
-}
-
-// Replace placeholders in `url` (already expanded by the watch) with the stored secrets.
-// Only done when the URL's host matches the configured custom host, so a bad caller cannot
-// make us send the key to another server.
-export function restoreUrl(url, secret) {
-  if (typeof url !== 'string' || !secret || !/\{znav[qp]\}/.test(url)) return url
-  const hp = secret.host.split('{s}').map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('[a-z0-9-]+')
-  if (parseHost(url.replace(/\{znav[qp]\}/g, 'x')) === '' || !new RegExp('^' + hp + '$').test(parseHost(url))) return url
-  let i = 0
-  const out = url.replace(/\{znavp\}/g, () => (i < secret.p.length ? secret.p[i++] : '{znavp}'))
-  return out.replace(/\{znavq\}/, () => secret.q)
-}
-
-function carto(z, warning) {
-  const p = PRESETS[DEFAULT_PROVIDER]
-  const map = { ...p, subdomains: p.subdomains.slice(), zoom: z }
+function opaque(z, base, warning) {
+  const map = { urlTemplate: OPAQUE_URL_TEMPLATE, subdomains: [], zoom: z, attribution: base.attribution }
   if (warning) map.warning = warning
-  return { map, warning, secret: null }
+  return { map, warning }
 }
 
-// Returns { map, warning?, secret }. `secret` is phone-side only: never send it to the watch.
-export function buildMapConfig({ provider, customUrl, zoom } = {}) {
-  const z = clampZoom(zoom)
-  if (provider === 'custom') {
-    if (isOsmTileHost(customUrl)) return carto(z, 'OSM_TILE_POLICY')
-    if (!isValidCustomUrl(customUrl)) return carto(z, 'BAD_CUSTOM_URL')
-    const { template, secret } = redactTemplate(customUrl)
-    return {
-      map: {
-        urlTemplate: template,
-        subdomains: template.includes('{s}') ? ['a', 'b', 'c'] : [],
-        zoom: z,
-        attribution: '© OpenStreetMap',
-      },
-      secret,
-    }
+// Phone-side only: the real template and its subdomains for the current settings.
+function resolveReal({ provider, customUrl } = {}) {
+  if (provider === 'custom' && !isOsmTileHost(customUrl) && isValidCustomUrl(customUrl)) {
+    return { template: customUrl.trim(), subdomains: CUSTOM_SUBS, attribution: '© OpenStreetMap' }
   }
   const p = PRESETS[provider] || PRESETS[DEFAULT_PROVIDER]
-  return { map: { ...p, subdomains: p.subdomains.slice(), zoom: z }, secret: null }
+  return { template: p.urlTemplate, subdomains: p.subdomains, attribution: p.attribution }
+}
+
+// Returns { map, warning? }. The map object is opaque: it never contains any part of a custom
+// template (host, path, key). The real URL is rebuilt phone-side by wrapDownload().
+export function buildMapConfig({ provider, customUrl, zoom } = {}) {
+  const z = clampZoom(zoom)
+  let warning
+  if (provider === 'custom') {
+    if (isOsmTileHost(customUrl)) warning = 'OSM_TILE_POLICY'
+    else if (!isValidCustomUrl(customUrl)) warning = 'BAD_CUSTOM_URL'
+  }
+  return opaque(z, resolveReal({ provider, customUrl }), warning)
 }
 
 // '' | 'BAD_CUSTOM_URL' | 'OSM_TILE_POLICY' for the settings page.
@@ -117,7 +95,33 @@ export function mapWarning(settings) {
   return buildMapConfig(settings).warning || ''
 }
 
-// Used by the side service's download hook.
-export function restoreFromSettings(settings, url) {
-  return restoreUrl(url, buildMapConfig(settings).secret)
+// Turn an opaque watch URL into the real tile URL; null if it is not a valid opaque URL.
+export function rebuildUrl(settings, url) {
+  const m = typeof url === 'string' ? OPAQUE_RE.exec(url) : null
+  if (!m) return null
+  const z = Number(m[1])
+  const x = Number(m[2])
+  const y = Number(m[3])
+  if (z > 20 || x >= 2 ** z || y >= 2 ** z) return null
+  const r = resolveReal(settings)
+  const sub = r.subdomains.length ? r.subdomains[(x + y) % r.subdomains.length] : ''
+  return r.template
+    .replace(/\{s\}/g, sub)
+    .replace(/\{z\}/g, String(z))
+    .replace(/\{x\}/g, String(x))
+    .replace(/\{y\}/g, String(y))
+}
+
+// Wrap a host's download(url, opts). Opaque URLs are rebuilt from the CURRENT settings; any other
+// URL mentioning znav.invalid throws (the file pipeline turns that into a failed transfer);
+// unrelated URLs pass through unchanged.
+export function wrapDownload(originalFn, getSettings) {
+  return function download(url, opts) {
+    if (typeof url === 'string' && /znav\.invalid/i.test(url)) {
+      const real = rebuildUrl(getSettings(), url)
+      if (!real) throw new Error('Rejected tile URL')
+      return originalFn.call(this, real, opts)
+    }
+    return originalFn.call(this, url, opts)
+  }
 }

@@ -118,7 +118,7 @@ AppSettingsPage({
             })
           : null,
         mapProvider === 'custom'
-          ? Text({ paragraph: true, style: { fontSize: '12px' } }, 'Must be https and contain {z} {x} {y}. Keep your key private / Giữ kín API key.')
+          ? Text({ paragraph: true, style: { fontSize: '12px' } }, 'Must be https and contain {z} {x} {y}. API keys stay on the phone and are never sent to the watch / Key chỉ lưu trên điện thoại, không gửi tới đồng hồ.')
           : null,
         mapWarnText ? Text({ paragraph: true, style: { fontSize: '12px', color: '#d32f2f' } }, mapWarnText) : null,
         Text({ paragraph: true, style: { fontSize: '12px' } }, 'Zoom'),
