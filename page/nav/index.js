@@ -33,7 +33,9 @@ BasePage.use(pagePlugin)
 
 const REROUTE_MIN_MS = 20000
 const REROUTE_MAX_MS = 120000 // exponential backoff cap for consecutive failed/repeated reroutes
-const ROUTE_TIMEOUT_MS = 30000
+// Longer than TILE_TIMEOUT_MS: an in-flight tile (cache is paused, but the current transfer
+// finishes) may share BLE with the route request.
+const ROUTE_TIMEOUT_MS = 60000
 const KEEP_AWAKE_MS = 600000 // re-armed every 5 min while page is alive
 const ARROWS = ['depart', 'straight', 'slight-left', 'left', 'sharp-left', 'slight-right',
   'right', 'sharp-right', 'uturn', 'roundabout', 'arrive']

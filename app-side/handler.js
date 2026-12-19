@@ -40,6 +40,7 @@ export function createHandler({ getItem, fetchJson = defaultFetchJson }) {
         provider: getItem('mapProvider'),
         customUrl: getItem('mapCustomUrl'),
         zoom: getItem('mapZoom'),
+        salt: getItem('mapRevSalt') || '',
       })
       res(null, { ok: true, map: cfg.map, ...(cfg.warning ? { warning: cfg.warning } : {}) })
       return

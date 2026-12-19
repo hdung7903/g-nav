@@ -64,18 +64,19 @@ export function isValidCustomUrl(u) {
 }
 
 // Non-secret revision of the effective tile source, so the watch can tell that the provider
-// changed even though it always sees the same opaque template. A 32-bit hash cannot be
-// reversed into a long API key.
-export function configRev(base, z) {
-  const str = base.template + '|' + base.subdomains.join(',') + '|' + z
+// changed even though it always sees the same opaque template. Mixed with a random per-install
+// salt that never leaves the phone, so the rev carries no usable information about the key
+// (not even for short keys an attacker could brute-force against an unsalted hash).
+export function configRev(base, z, salt = '') {
+  const str = salt + '|' + base.template + '|' + base.subdomains.join(',') + '|' + z
   let h = 5381
   for (let i = 0; i < str.length; i++) h = ((h * 33) ^ str.charCodeAt(i)) >>> 0
   return h.toString(16)
 }
 
-function opaque(z, base, warning) {
+function opaque(z, base, warning, salt) {
   const map = { urlTemplate: OPAQUE_URL_TEMPLATE, subdomains: [], zoom: z, attribution: base.attribution }
-  if (base.template) map.rev = configRev(base, z)
+  if (base.template) map.rev = configRev(base, z, salt)
   if (warning) map.warning = warning
   return { map, warning }
 }
@@ -91,14 +92,21 @@ function resolveReal({ provider, customUrl } = {}) {
 
 // Returns { map, warning? }. The map object is opaque: it never contains any part of a custom
 // template (host, path, key). The real URL is rebuilt phone-side by wrapDownload().
-export function buildMapConfig({ provider, customUrl, zoom } = {}) {
+// Random salt for configRev; generated once by the side service and kept in settingsStorage.
+export function newRevSalt() {
+  let s = ''
+  for (let i = 0; i < 4; i++) s += Math.floor(Math.random() * 0x100000000).toString(16).padStart(8, '0')
+  return s
+}
+
+export function buildMapConfig({ provider, customUrl, zoom, salt } = {}) {
   const z = clampZoom(zoom)
   let warning
   if (provider === 'custom') {
     if (isOsmTileHost(customUrl)) warning = 'OSM_TILE_POLICY'
     else if (!isValidCustomUrl(customUrl)) warning = 'BAD_CUSTOM_URL'
   }
-  return opaque(z, resolveReal({ provider, customUrl }), warning)
+  return opaque(z, resolveReal({ provider, customUrl }), warning, salt || '')
 }
 
 // '' | 'BAD_CUSTOM_URL' | 'OSM_TILE_POLICY' for the settings page.
@@ -134,14 +142,23 @@ export function rebuildUrl(settings, url) {
 export function sanitizeFailures(task) {
   if (!task || (typeof task !== 'object' && typeof task !== 'function')) return task
   try {
+    // If the host object takes callbacks through a native accessor (own or on its prototype),
+    // keep feeding it, otherwise the native side would never see a fail callback.
+    let nativeSet
+    for (let o = task; o && !nativeSet; o = Object.getPrototypeOf(o)) {
+      const d = Object.getOwnPropertyDescriptor(o, 'onFail')
+      if (d) { nativeSet = d.set; break }
+    }
     let handler
+    const wrapped = (e) => handler && handler({ message: 'Tile download failed', code: e && e.code })
     Object.defineProperty(task, 'onFail', {
       configurable: true,
       enumerable: false,
-      get() {
-        return handler && ((e) => handler({ message: 'Tile download failed', code: e && e.code }))
+      get() { return handler ? wrapped : undefined },
+      set(fn) {
+        handler = typeof fn === 'function' ? fn : undefined
+        if (nativeSet) nativeSet.call(task, handler ? wrapped : fn)
       },
-      set(fn) { handler = typeof fn === 'function' ? fn : undefined },
     })
   } catch (e) { /* non-configurable native property: leave as is */ }
   return task

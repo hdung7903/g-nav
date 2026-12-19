@@ -169,3 +169,30 @@ test('{r} retina token in custom template is expanded to empty', () => {
   assert.ok(!got.includes('{r}'), got)
   assert.ok(got.endsWith('/16/52038/28850.png'), got)
 })
+
+test('sanitizeFailures keeps feeding a native prototype accessor', async () => {
+  const { sanitizeFailures } = await import('../lib/map-config.js')
+  let nativeCb
+  class NativeTask {}
+  Object.defineProperty(NativeTask.prototype, 'onFail', {
+    configurable: true,
+    get() { return nativeCb },
+    set(fn) { nativeCb = fn },
+  })
+  const t = sanitizeFailures(new NativeTask())
+  let got
+  t.onFail = (e) => { got = e }
+  assert.equal(typeof nativeCb, 'function', 'native side received a callback')
+  nativeCb({ message: 'GET https://x.example/?key=SECRETKEY123 failed', code: 7 })
+  assert.deepEqual(got, { message: 'Tile download failed', code: 7 })
+  t.onFail = undefined
+  assert.equal(nativeCb, undefined)
+})
+
+test('rev is salted: same config, different salt -> different rev; same salt stable', () => {
+  const s = { provider: 'custom', customUrl: 'https://tiles.example.com/{z}/{x}/{y}.png?key=abc', zoom: '16' }
+  const a = buildMapConfig({ ...s, salt: 'aaaa' }).map.rev
+  const b = buildMapConfig({ ...s, salt: 'bbbb' }).map.rev
+  assert.notEqual(a, b)
+  assert.equal(a, buildMapConfig({ ...s, salt: 'aaaa' }).map.rev)
+})

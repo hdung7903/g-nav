@@ -2,7 +2,7 @@ import { BaseSideService } from '@zeppos/zml/base-side'
 import { sidePlugin } from '@zeppos/zml/file-pipeline/side'
 import { geocode } from './geocode.js'
 import { createHandler } from './handler.js'
-import { mapWarning, wrapDownload } from './lib/map-config.js'
+import { mapWarning, wrapDownload, newRevSalt } from './lib/map-config.js'
 
 const handler = createHandler({ getItem: (k) => settings.settingsStorage.getItem(k) })
 
@@ -45,6 +45,7 @@ AppSideService(
   BaseSideService({
     onInit() {
       syncMapWarning()
+      if (!settings.settingsStorage.getItem('mapRevSalt')) settings.settingsStorage.setItem('mapRevSalt', newRevSalt())
       // The watch only knows an opaque tile URL; rebuild the real one (with any key) here.
       if (typeof this.download !== 'function') {
         console.log('[znav] this.download is not a function: ZML file pipeline layout changed; map tiles will not load')
