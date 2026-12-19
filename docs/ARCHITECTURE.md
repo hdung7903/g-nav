@@ -72,6 +72,8 @@ const nav = createNavigator(route, {
   prepareMeters: 150,   // alert "prepare" once when crossing this distance to next step
   nowMeters: 30,        // alert "now" once when crossing this distance to next step
   offRouteExitMeters: 24, // hysteresis: leave off-route only below this (default offRouteMeters*0.6)
+  approachMaxFixes: 90,   // approach not joined after N fixes -> off-route (reroute)
+  approachDivergeMeters: 50, // approach distance to route grew this much over its minimum -> off-route
 })
 const state = nav.update({ lat, lon, accuracy })   // call on every GPS fix
 // state = {
@@ -107,3 +109,7 @@ Also exported from `shared/geo.js`: `haversine(a, b)`, `projectOnSegment(p, a, b
 - GPS gap > `maxJumpMeters` (150 m) triggers a global re-localisation.
 - Watch reroute uses exponential backoff 20 s → 120 s while staying off-route; resets once back on route.
 - Side service unknown request methods get no reply; unexpected conversion bugs return `INTERNAL`.
+- Approach phase: arrival is checked by straight-line distance to the destination; joining the route prefers the
+  earliest segment (within 15 m of the nearest) so loop routes start at the beginning.
+- prepare/now alerts re-arm within a step only after moving back beyond `prepareMeters` (or stepIndex decreasing).
+- Watch: request rejection (BLE/timeout) -> "No connection"; exceptions in local handling -> "Watch app error".

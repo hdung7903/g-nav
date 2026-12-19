@@ -159,3 +159,18 @@ test('http.fetchJson with stubbed global fetch', async () => {
     await assert.rejects(fetchJson('http://x'), /HTTP 500/)
   } finally { globalThis.fetch = orig }
 })
+
+test('fallback without step geometry handles dense geometry (> 200 points between steps)', () => {
+  const o = build([
+    { pts: line(21, 105, 400, 5e-5, 0), m: { type: 'depart' } }, // ~2.2 km, ~5.5 m spacing
+    { pts: line(21 + 399 * 5e-5, 105, 300, 0, 5e-5), m: { type: 'turn', modifier: 'right' } },
+    { pts: [[21 + 399 * 5e-5, 105 + 299 * 5e-5], [21 + 399 * 5e-5, 105 + 299 * 5e-5]], m: { type: 'arrive' } },
+  ])
+  for (const s of o.routes[0].legs[0].steps) delete s.geometry
+  const r = convertRoute(o, dest, 'foot')
+  check(r)
+  const turn = r.steps.find((s) => s.type === 'right')
+  assert.ok(turn, 'right turn kept')
+  const p = r.points[turn.i]
+  assert.ok(Math.abs(p[0] - (21 + 399 * 5e-5)) < 2e-5 && Math.abs(p[1] - 105) < 2e-5, `turn at corner, got ${p}`)
+})

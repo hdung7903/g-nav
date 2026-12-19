@@ -358,3 +358,86 @@ test('loop route (start ~ end) works and arrives only at the end', () => {
   })
   assert.ok(arrivedAt.length > 0 && arrivedAt[0] >= path.length - 6, 'arrived early at ' + arrivedAt[0])
 })
+
+function northRoute(len) {
+  const points = []
+  for (let y = 0; y <= len; y += 50) points.push(pt(0, y))
+  return { points, steps: [{ i: 0, type: 'depart', name: '' }, { i: points.length - 1, type: 'arrive', name: '' }] }
+}
+
+test('approach: parallel path 60 m off that ends at the destination arrives', () => {
+  const nav = createNavigator(northRoute(1000))
+  const alerts = []
+  let s
+  for (let y = 0; y <= 980; y += 20) {
+    s = nav.update(at(60, y))
+    if (s.alert) alerts.push(s.alert)
+  }
+  assert.deepEqual(alerts, [])
+  assert.equal(s.approaching, true)
+  s = nav.update(at(10, 1000))
+  assert.equal(s.status, 'arrived')
+  assert.equal(s.alert, 'arrived')
+  assert.equal(s.distRemaining, 0)
+  assert.equal(nav.update(at(10, 1000)).alert, null)
+})
+
+test('approach: diverging path ends as off-route exactly once', () => {
+  const nav = createNavigator(northRoute(1000))
+  const alerts = []
+  let s
+  for (const x of [60, 60, 70, 90, 120, 160, 200, 250]) {
+    s = nav.update(at(x, 0))
+    alerts.push(s.alert)
+  }
+  assert.equal(alerts.filter((a) => a === 'off-route').length, 1)
+  assert.equal(s.status, 'off-route')
+  assert.equal(s.approaching, false)
+})
+
+test('approach: drags on longer than approachMaxFixes -> off-route', () => {
+  const nav = createNavigator(northRoute(1000), { approachMaxFixes: 10 })
+  const alerts = []
+  let s
+  for (let i = 0; i < 14; i++) { s = nav.update(at(60, i * 5)); alerts.push(s.alert) }
+  assert.equal(alerts.filter((a) => a === 'off-route').length, 1)
+  assert.equal(alerts.indexOf('off-route'), 10)
+  assert.equal(s.status, 'off-route')
+})
+
+test('approach exit on a loop route snaps near the start, not the end', () => {
+  const points = []
+  for (let y = 0; y <= 200; y += 20) points.push(pt(0, y))
+  for (let x = 20; x <= 200; x += 20) points.push(pt(x, 200))
+  for (let y = 180; y >= 0; y -= 20) points.push(pt(200, y))
+  for (let x = 180; x >= 10; x -= 10) points.push(pt(x, 0))
+  const nav = createNavigator({ points, steps: [{ i: 0, type: 'depart', name: '' }, { i: points.length - 1, type: 'arrive', name: '' }] })
+  let s = nav.update(at(15, -80))
+  assert.equal(s.approaching, true)
+  s = nav.update(at(15, -35))
+  assert.equal(s.approaching, false)
+  assert.equal(s.status, 'navigating')
+  assert.ok(s.distRemaining > 780, 'rem=' + s.distRemaining)
+})
+
+test('jitter 35-45 m behind a turn right after the now alert does not refire it', () => {
+  const nav = createNavigator(lRoute())
+  const alerts = []
+  let y = 0
+  for (; y <= 275; y += 5) { const s = nav.update(at(0, y)); if (s.alert) alerts.push(s.alert) }
+  assert.deepEqual(alerts, ['prepare', 'now'])
+  for (const back of [235, 240, 235, 245, 240]) {
+    const s = nav.update(at(0, back))
+    assert.equal(s.alert, null)
+  }
+  for (let yy = 240; yy <= 300; yy += 5) assert.equal(nav.update(at(0, yy)).alert, null)
+})
+
+test('walking back beyond prepareMeters re-arms the step alerts', () => {
+  const nav = createNavigator(lRoute())
+  for (let y = 0; y <= 285; y += 5) nav.update(at(0, y))
+  for (let y = 280; y >= 100; y -= 10) nav.update(at(0, y))
+  const again = []
+  for (let y = 100; y <= 290; y += 5) again.push(nav.update(at(0, y)).alert)
+  assert.ok(again.includes('prepare') && again.includes('now'))
+})

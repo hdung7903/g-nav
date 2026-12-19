@@ -89,18 +89,22 @@ function decodeGeometry(g) {
   return null
 }
 
-const SEARCH_WINDOW = 200
+const NEAREST_WINDOW = 2000 // points; only bounds the "nearest" fallback
 const NEAR_SQ = 2e-5 * 2e-5 // ~2 m in degrees^2
 
-// Fallback: first point within ~2 m, else nearest, searching forward in a bounded window.
+// Fallback when step geometries are unavailable: scanning forward from the previous
+// manoeuvre, take the FIRST point within ~2 m (manoeuvre locations lie on the full
+// geometry, and forward order keeps loop routes correct). Only if none matches, use the
+// nearest point within a bounded window so a distant revisit can't be chosen.
 function searchForward(full, loc, from) {
-  const end = Math.min(full.length, from + SEARCH_WINDOW)
+  const start = Math.min(from, full.length - 1)
+  const nearestEnd = Math.min(full.length, start + NEAREST_WINDOW)
   let best = Infinity
-  let idx = Math.min(from, full.length - 1)
-  for (let i = from; i < end; i++) {
+  let idx = start
+  for (let i = start; i < full.length; i++) {
     const d = sqDist(full[i], loc)
     if (d <= NEAR_SQ) return i
-    if (d < best) { best = d; idx = i }
+    if (i < nearestEnd && d < best) { best = d; idx = i }
   }
   return idx
 }

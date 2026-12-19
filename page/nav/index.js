@@ -21,15 +21,12 @@ const ERROR_TEXT = {
   NO_ROUTE: 'No route found',
   NETWORK: 'No connection (phone)',
   INTERNAL: 'Route error (phone app)',
+  APP: 'Watch app error',
 }
 
-// ZML timeouts / BLE failures reject with arbitrary messages; show them as NETWORK.
-// Side-service codes are UPPER_SNAKE; anything else is a transport error.
-function errorText(err) {
-  const msg = String((err && err.message) || err || 'UNKNOWN')
-  if (ERROR_TEXT[msg]) return ERROR_TEXT[msg]
-  if (/^[A-Z_]+$/.test(msg)) return 'Error: ' + msg
-  return ERROR_TEXT.NETWORK
+// Maps an error code returned by the side service ({ ok:false, error }) to display text.
+function errorText(code) {
+  return ERROR_TEXT[code] || 'Error: ' + String(code)
 }
 
 Page(
@@ -139,36 +136,46 @@ Page(
       st.requesting = true
       st.lastRouteAt = Date.now()
       if (!reroute) this.setPhase('loading')
+      // Two separate failure paths: the request promise rejecting means a transport problem
+      // (BLE down, ZML timeout) -> NETWORK; an exception in our own handling is a local bug
+      // and must not be disguised as "No connection".
+      const fail = (text) => {
+        st.requesting = false
+        st.rerouting = false
+        if (reroute && st.nav) return // keep navigating on old route; retry after backoff
+        this.setPhase('error', text)
+      }
       this.request(
         { method: METHOD.GET_ROUTE, params: { from: { lat: st.fix.lat, lon: st.fix.lon } } },
         { timeout: ROUTE_TIMEOUT_MS }
-      )
-        .then((res) => {
+      ).then(
+        (res) => {
           if (this.destroyed) return
-          st.requesting = false
           if (!res || !res.ok || !res.route) {
-            throw new Error((res && res.error) || 'UNKNOWN')
-          }
-          st.route = res.route
-          if (st.nav) st.nav.reset(res.route)
-          else st.nav = createNavigator(res.route, {
-            offRouteMeters: 40, offRouteSamples: 3, arriveMeters: 20,
-            prepareMeters: 150, nowMeters: 30,
-          })
-          st.rerouting = false
-          this.setPhase('navigating')
-          this.handleState(st.nav.update(st.fix))
-        })
-        .catch((err) => {
-          if (this.destroyed) return
-          st.requesting = false
-          st.rerouting = false
-          if (reroute && st.nav) {
-            // keep navigating on old route; will retry after debounce
+            fail(errorText((res && res.error) || 'UNKNOWN'))
             return
           }
-          this.setPhase('error', errorText(err))
-        })
+          try {
+            st.requesting = false
+            st.route = res.route
+            if (st.nav) st.nav.reset(res.route)
+            else st.nav = createNavigator(res.route, {
+              offRouteMeters: 40, offRouteSamples: 3, arriveMeters: 20,
+              prepareMeters: 150, nowMeters: 30,
+            })
+            st.rerouting = false
+            this.setPhase('navigating')
+            this.handleState(st.nav.update(st.fix))
+          } catch (e) {
+            console.log('ZNav route handling error: ' + (e && e.message))
+            fail(ERROR_TEXT.APP)
+          }
+        },
+        () => {
+          if (this.destroyed) return
+          fail(ERROR_TEXT.NETWORK)
+        }
+      )
     },
 
     // ---- nav state ----
