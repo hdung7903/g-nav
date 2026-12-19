@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { buildMapConfig, clampZoom, isValidCustomUrl } from '../lib/map-config.js'
+import { buildMapConfig, clampZoom, isValidCustomUrl, redactTemplate, restoreUrl, restoreFromSettings, mapWarning, isOsmTileHost } from '../lib/map-config.js'
 import { createHandler } from '../handler.js'
 
 const call = (store, method = 'GET_MAP_CONFIG') => {
@@ -22,7 +22,8 @@ test('presets and defaults', () => {
 test('custom url valid / invalid', () => {
   const u = 'https://api.maptiler.com/maps/streets-v2/256/{z}/{x}/{y}.png?key=K'
   const ok = buildMapConfig({ provider: 'custom', customUrl: u })
-  assert.equal(ok.map.urlTemplate, u)
+  assert.equal(ok.map.urlTemplate, 'https://api.maptiler.com/maps/streets-v2/256/{z}/{x}/{y}.png?{znavq}')
+  assert.deepEqual(ok.map.subdomains, [])
   assert.equal(ok.map.attribution, '© OpenStreetMap')
   assert.equal(ok.warning, undefined)
   for (const bad of ['http://a/{z}/{x}/{y}.png', 'https://a/{z}/{x}.png', '', undefined]) {
@@ -49,4 +50,47 @@ test('handler GET_MAP_CONFIG', () => {
   const w = call({ mapProvider: 'custom', mapCustomUrl: 'ftp://x' })
   assert.equal(w.warning, 'BAD_CUSTOM_URL')
   assert.equal(call({}, 'UNKNOWN'), undefined)
+})
+
+test('subdomains only with {s}', () => {
+  const r = buildMapConfig({ provider: 'custom', customUrl: 'https://{s}.example.com/{z}/{x}/{y}.png' })
+  assert.deepEqual(r.map.subdomains, ['a', 'b', 'c'])
+})
+
+test('OSM tile hosts blocked', () => {
+  for (const h of ['tile.openstreetmap.org', 'a.tile.openstreetmap.org', '{s}.tile.openstreetmap.org', 'tile.osm.org']) {
+    const u = `https://${h}/{z}/{x}/{y}.png`
+    assert.equal(isOsmTileHost(u), true)
+    const r = buildMapConfig({ provider: 'custom', customUrl: u })
+    assert.equal(r.warning, 'OSM_TILE_POLICY')
+    assert.equal(r.map.warning, 'OSM_TILE_POLICY')
+    assert.match(r.map.urlTemplate, /dark_all/)
+  }
+  assert.equal(isOsmTileHost('https://notile.openstreetmap.org.evil.com/{z}/{x}/{y}'), false)
+  assert.equal(mapWarning({ provider: 'custom', customUrl: 'x' }), 'BAD_CUSTOM_URL')
+  assert.equal(mapWarning({ provider: 'carto-dark' }), '')
+})
+
+test('redaction hides key and restores round trip', () => {
+  const key = 'abcdefghij0123456789KEY'
+  const u = `https://tiles.example.com/${key}/{z}/{x}/{y}.png?key=SECRET&a=1`
+  const { template, secret } = redactTemplate(u)
+  assert.equal(template, 'https://tiles.example.com/{znavp}/{z}/{x}/{y}.png?{znavq}')
+  assert.ok(!template.includes('SECRET') && !template.includes(key))
+  const watchUrl = template.replace('{z}', '16').replace('{x}', '1').replace('{y}', '2')
+  assert.equal(restoreUrl(watchUrl, secret), `https://tiles.example.com/${key}/16/1/2.png?key=SECRET&a=1`)
+  // wrong host: never restore
+  assert.equal(restoreUrl(watchUrl.replace('tiles.example.com', 'evil.com'), secret), watchUrl.replace('tiles.example.com', 'evil.com'))
+  // handler output carries no secret
+  const out = call({ mapProvider: 'custom', mapCustomUrl: u })
+  assert.ok(!JSON.stringify(out).includes('SECRET') && !JSON.stringify(out).includes(key))
+  assert.equal(restoreFromSettings({ provider: 'custom', customUrl: u }, watchUrl), `https://tiles.example.com/${key}/16/1/2.png?key=SECRET&a=1`)
+  assert.equal(restoreFromSettings({ provider: 'carto-dark' }, 'https://a.basemaps.cartocdn.com/x.png'), 'https://a.basemaps.cartocdn.com/x.png')
+})
+
+test('restore with {s} host and tokens in query invalid', () => {
+  const u = 'https://{s}.ex.com/{z}/{x}/{y}.png?k=1'
+  const { template, secret } = redactTemplate(u)
+  assert.equal(restoreUrl(template.replace('{s}', 'b'), secret), 'https://b.ex.com/{z}/{x}/{y}.png?k=1')
+  assert.equal(isValidCustomUrl('https://ex.com/{z}/{x}/{y}.png?z={z}'), false)
 })

@@ -40,6 +40,11 @@ AppSettingsPage({
       ? store.getItem('mapProvider')
       : 'carto-dark'
     const mapZoom = MAP_ZOOMS.includes(store.getItem('mapZoom')) ? store.getItem('mapZoom') : '16'
+    const mapWarn = store.getItem('mapWarning')
+    const mapWarnText =
+      mapWarn === 'BAD_CUSTOM_URL' ? 'Custom URL invalid (needs https and {z}/{x}/{y}); using CARTO Dark'
+      : mapWarn === 'OSM_TILE_POLICY' ? 'tile.openstreetmap.org forbids app use; using CARTO Dark'
+      : ''
     const choiceStyle = (on) => ({
       fontSize: '14px',
       borderRadius: '20px',
@@ -115,6 +120,7 @@ AppSettingsPage({
         mapProvider === 'custom'
           ? Text({ paragraph: true, style: { fontSize: '12px' } }, 'Must be https and contain {z} {x} {y}. Keep your key private / Giữ kín API key.')
           : null,
+        mapWarnText ? Text({ paragraph: true, style: { fontSize: '12px', color: '#d32f2f' } }, mapWarnText) : null,
         Text({ paragraph: true, style: { fontSize: '12px' } }, 'Zoom'),
         View(
           { style: { display: 'flex', flexDirection: 'row', flexWrap: 'wrap' } },
@@ -128,6 +134,7 @@ AppSettingsPage({
         ),
         Text({ paragraph: true, style: { fontSize: '12px' } }, '16 = default. 17 = more detail, more tiles to transfer / chi tiết hơn, tải nhiều tile hơn.'),
         Text({ paragraph: true, style: { fontSize: '12px', color: '#666' } }, 'Map tiles © OpenStreetMap contributors, © CARTO. Free tile services have fair-use limits.'),
+        Text({ paragraph: true, style: { fontSize: '12px', color: '#666' } }, 'CARTO free basemaps: non-commercial / low volume only.'),
       ]),
 
       Section({}, [

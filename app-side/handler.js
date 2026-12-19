@@ -41,7 +41,8 @@ export function createHandler({ getItem, fetchJson = defaultFetchJson }) {
         customUrl: getItem('mapCustomUrl'),
         zoom: getItem('mapZoom'),
       })
-      res(null, { ok: true, ...cfg })
+      // cfg.secret stays on the phone; never forward it.
+      res(null, { ok: true, map: cfg.map, ...(cfg.warning ? { warning: cfg.warning } : {}) })
       return
     }
     if (method === 'GET_ROUTE') {

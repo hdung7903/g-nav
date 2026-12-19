@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { clipSegment, toScreen, routeOverlay, assignTiles, inRect } from '../page/nav/map-overlay.js'
+import { diffSlots, slotsFromAssigned, configRetryDelay, mapConfigChanged, isStaleTileFile, warningText,
+  clipSegment, toScreen, routeOverlay, assignTiles, inRect } from '../page/nav/map-overlay.js'
 
 const rect = { x0: 0, y0: 0, x1: 100, y1: 100 }
 const project = (lat, lon) => ({ x: lon, y: lat }) // identity "projection"
@@ -51,4 +52,36 @@ test('assignTiles packs only available tiles, up to max', () => {
   const have = { a: '/p/a', c: '/p/c', d: '/p/d' }
   const r = assignTiles(vis, (k) => have[k], 2)
   assert.deepEqual(r, [{ slot: 0, x: 0, y: 1, src: '/p/a' }, { slot: 1, x: -256, y: 1, src: '/p/c' }])
+})
+
+test('diffSlots only reports changed slots', () => {
+  const a = slotsFromAssigned([{ x: 1, y: 2, src: 'a' }, { x: 5, y: 6, src: 'b' }], 3)
+  assert.equal(diffSlots([], slotsFromAssigned([], 3)).length, 0)
+  assert.deepEqual(diffSlots(a, a), [])
+  const first = diffSlots([], a)
+  assert.equal(first.length, 2)
+  assert.equal(first[0].wasVisible, false)
+  const b = slotsFromAssigned([{ x: 3, y: 2, src: 'a' }], 3)
+  assert.deepEqual(diffSlots(a, b), [
+    { slot: 0, visible: true, x: 3, y: 2, src: 'a', wasVisible: true },
+    { slot: 1, visible: false },
+  ])
+})
+
+test('configRetryDelay backs off 10s, 30s, then 60s', () => {
+  assert.deepEqual([0, 1, 2, 3, 10].map(configRetryDelay), [10000, 30000, 60000, 60000, 60000])
+})
+
+test('mapConfigChanged / isStaleTileFile / warningText', () => {
+  const m = { urlTemplate: 'u', zoom: 16, subdomains: [] }
+  assert.equal(mapConfigChanged(m, { ...m }), false)
+  assert.equal(mapConfigChanged(m, { ...m, zoom: 15 }), true)
+  assert.equal(mapConfigChanged(m, { ...m, urlTemplate: 'v' }), true)
+  assert.equal(mapConfigChanged(m, { ...m, subdomains: ['a'] }), true)
+  assert.equal(mapConfigChanged(null, m), true)
+  assert.ok(isStaleTileFile('zml-download-123.png') && isStaleTileFile('zml-download-x.tga'))
+  assert.ok(!isStaleTileFile('other.png') && !isStaleTileFile('zml-download-1.txt') && !isStaleTileFile(null))
+  assert.match(warningText('BAD_CUSTOM_URL'), /invalid/)
+  assert.match(warningText('OSM_TILE_POLICY'), /OSM/)
+  assert.equal(warningText(undefined), '')
 })

@@ -72,3 +72,56 @@ export function assignTiles(visible, getPath, max) {
   }
   return out
 }
+
+// Diff tile-slot state. prev/next: arrays of { x, y, src, visible }. Returns the updates needed:
+// [{ slot, visible, x?, y?, src? }] (x/y/src only when the slot becomes/stays visible and changed).
+export function diffSlots(prev, next) {
+  const out = []
+  const n = Math.max(prev ? prev.length : 0, next ? next.length : 0)
+  for (let i = 0; i < n; i++) {
+    const p = (prev && prev[i]) || { visible: false }
+    const q = (next && next[i]) || { visible: false }
+    if (!q.visible) {
+      if (p.visible) out.push({ slot: i, visible: false })
+    } else if (!p.visible || p.x !== q.x || p.y !== q.y || p.src !== q.src) {
+      out.push({ slot: i, visible: true, x: q.x, y: q.y, src: q.src, wasVisible: !!p.visible })
+    }
+  }
+  return out
+}
+
+// Build the next slot array of fixed `size` from assignTiles() output.
+export function slotsFromAssigned(used, size) {
+  const out = []
+  for (let i = 0; i < size; i++) {
+    const u = used[i]
+    out.push(u ? { x: u.x, y: u.y, src: u.src, visible: true } : { visible: false })
+  }
+  return out
+}
+
+// Config retry delay (ms) for the nth failed attempt (0-based): 10 s, 30 s, then 60 s forever.
+export function configRetryDelay(attempt) {
+  const d = [10000, 30000, 60000]
+  return d[Math.min(Math.max(attempt | 0, 0), d.length - 1)]
+}
+
+// True when the tile source differs (cache must be recreated).
+export function mapConfigChanged(a, b) {
+  if (!a || !b) return a !== b
+  return a.urlTemplate !== b.urlTemplate || a.zoom !== b.zoom ||
+    JSON.stringify(a.subdomains || []) !== JSON.stringify(b.subdomains || [])
+}
+
+// Stale tile files left by a crashed session in data://download.
+export function isStaleTileFile(name) {
+  return typeof name === 'string' && /^zml-download-.*\.(png|tga|jpg|jpeg|bin)$/i.test(name)
+}
+
+const WARNING_TEXT = {
+  BAD_CUSTOM_URL: 'Map URL invalid \u2013 using CARTO',
+  OSM_TILE_POLICY: 'OSM tiles not allowed \u2013 using CARTO',
+}
+export function warningText(code) {
+  return typeof code === 'string' && code ? (WARNING_TEXT[code] || 'Map: ' + code) : ''
+}

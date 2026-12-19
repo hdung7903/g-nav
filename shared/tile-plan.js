@@ -80,6 +80,26 @@ export function corridorTiles(points, z, fromIndex = 0, bufferTiles = 1, maxTile
   return out
 }
 
+// Compose the page's want list: visible tiles first, then corridor tiles, within capacity - 4.
+export function planWant(visible, corridor, capacity = 48) {
+  const limit = Math.max(1, capacity - 4)
+  const out = []
+  const seen = new Set()
+  for (const t of visible || []) {
+    if (seen.has(t.key)) continue
+    seen.add(t.key)
+    out.push(t)
+  }
+  if (out.length >= limit) return out.slice(0, capacity)
+  for (const t of corridor || []) {
+    if (out.length >= limit) break
+    if (seen.has(t.key)) continue
+    seen.add(t.key)
+    out.push(t)
+  }
+  return out
+}
+
 const RETRY_DELAYS = [2000, 5000]
 const GIVE_UP_COOLDOWN = 30000
 
@@ -99,6 +119,7 @@ export function createTileCache(opts) {
   let inflight = null // key
   let stamp = 0
   let gen = 0
+  let paused = false
 
   function evict() {
     while (entries.size > capacity) {
@@ -114,7 +135,7 @@ export function createTileCache(opts) {
   }
 
   function pump() {
-    if (inflight !== null) return
+    if (inflight !== null || paused) return
     while (queue.length) {
       const tile = queue.shift()
       if (entries.has(tile.key)) continue
@@ -171,10 +192,9 @@ export function createTileCache(opts) {
 
   return {
     want(tiles) {
-      const list = tiles || []
+      const list = (tiles || []).length > capacity ? tiles.slice(0, capacity) : tiles || []
       wanted = new Set()
       protectedKeys = new Set()
-      const half = Math.floor(capacity / 2)
       const q = []
       const t = now()
       // iterate in reverse so earlier (higher priority) entries get newer stamps
@@ -186,7 +206,7 @@ export function createTileCache(opts) {
         const tile = list[i]
         if (wanted.has(tile.key)) continue
         wanted.add(tile.key)
-        if (wanted.size <= half) protectedKeys.add(tile.key)
+        protectedKeys.add(tile.key)
         if (entries.has(tile.key) || tile.key === inflight) continue
         const f = failures.get(tile.key)
         if (f && (f.timer || f.until > t)) continue
@@ -194,6 +214,14 @@ export function createTileCache(opts) {
         q.push(tile)
       }
       queue = q
+      pump()
+    },
+    pause() {
+      paused = true
+    },
+    resume() {
+      if (!paused) return
+      paused = false
       pump()
     },
     get(key) {

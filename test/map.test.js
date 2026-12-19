@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { project, unproject, tileUrl, TILE } from '../shared/mercator.js'
-import { visibleTiles, corridorTiles, createTileCache } from '../shared/tile-plan.js'
+import { visibleTiles, corridorTiles, createTileCache, planWant } from '../shared/tile-plan.js'
 
 test('project known values', () => {
   assert.equal(TILE, 256)
@@ -207,4 +207,104 @@ test('cache: clear removes files and ignores late results', async () => {
   // usable again
   h.cache.want([tl(7)])
   assert.equal(h.calls.at(-1), '1/7/0')
+})
+
+// ---- planWant / churn / pause ----
+const mk = (n) => ({ z: 1, x: n, y: 0, key: `1/${n}/0` })
+
+test('planWant: visible first, dedup, truncated to capacity - 4', () => {
+  const vis = [mk(1), mk(2), mk(2)]
+  const cor = [mk(2), mk(3), mk(4), mk(5), mk(6)]
+  assert.deepEqual(planWant(vis, cor, 8).map((t) => t.key), ['1/1/0', '1/2/0', '1/3/0', '1/4/0'])
+  assert.equal(planWant(vis, cor, 48).length, 6)
+  const big = Array.from({ length: 10 }, (_, i) => mk(i))
+  assert.equal(planWant(big, cor, 8).length, 8) // visible only, truncated to capacity
+  assert.ok(planWant(big, cor, 8).every((t) => t.z === 1 && t.x < 8))
+  assert.equal(planWant(big, cor, 12).length, 10)
+})
+
+test('cache: want list larger than capacity is truncated, all protected', async () => {
+  const h = harness()
+  h.cache.want([1, 2, 3, 4, 5, 6].map(mk))
+  for (let i = 1; i <= 4; i++) {
+    h.pending.get(`1/${i}/0`).res('p' + i)
+    await tick()
+  }
+  assert.deepEqual(h.calls, ['1/1/0', '1/2/0', '1/3/0', '1/4/0']) // 5, 6 ignored
+  assert.deepEqual(h.removed, [])
+})
+
+test('cache: no churn walking a route at z17 with planWant', async () => {
+  const cap = 48
+  const calls = []
+  const unique = new Set()
+  const cache = createTileCache({
+    capacity: cap,
+    download: (t) => { calls.push(t.key); return Promise.resolve('p' + t.key) },
+    now: () => 0,
+  })
+  const view = { cx: 120, cy: 120, w: 240, h: 240 }
+  const pts = []
+  for (let i = 0; i <= 300; i++) pts.push([10.0 + i * 0.0001, 106.0 + i * 0.00009])
+  for (let i = 0; i < pts.length; i += 3) {
+    const c = project(pts[i][0], pts[i][1], 17)
+    const vis = visibleTiles(c, view, 17, 1)
+    const cor = corridorTiles(pts, 17, i, 1, 40)
+    const want = planWant(vis, cor, cap)
+    for (const t of want) unique.add(t.key)
+    cache.want(want)
+    for (let k = 0; k < 10; k++) await tick()
+  }
+  assert.ok(calls.length <= unique.size * 1.05, `${calls.length} downloads for ${unique.size} unique`)
+})
+
+test('cache: tile no longer wanted while in flight still lands and is evictable', async () => {
+  const g = harness()
+  g.cache.want([tl(1)])
+  g.cache.want([tl(2)])
+  g.pending.get('1/1/0').res('p1')
+  await tick()
+  assert.equal(g.cache.get('1/1/0'), 'p1')
+  assert.deepEqual(g.ready.map((r) => r[0]), ['1/1/0'])
+  g.cache.want([tl(2), tl(3), tl(4), tl(5), tl(6)].slice(0, 4))
+  for (let i = 2; i <= 5; i++) {
+    g.pending.get(`1/${i}/0`).res('p' + i)
+    await tick()
+  }
+  assert.ok(g.removed.includes('p1'))
+})
+
+test('cache: persistent failure is re-queued after cooldown when wanted again', async () => {
+  const h = harness()
+  h.cache.want([tl(1)])
+  for (let i = 0; i < 3; i++) {
+    h.pending.get('1/1/0').rej(new Error('x'))
+    await tick()
+    if (h.timers[i]) h.timers[i].fn()
+  }
+  assert.equal(h.calls.length, 3)
+  h.cache.want([tl(1)])
+  assert.equal(h.calls.length, 3) // cooling down
+  h.clock = 31000
+  h.cache.want([tl(1)])
+  assert.equal(h.calls.length, 4)
+  h.pending.get('1/1/0').res('ok')
+  await tick()
+  assert.equal(h.cache.get('1/1/0'), 'ok')
+})
+
+test('cache: pause holds new downloads, resume restarts in order', async () => {
+  const h = harness()
+  h.cache.want([tl(1), tl(2), tl(3)])
+  h.cache.pause()
+  h.pending.get('1/1/0').res('p1') // in-flight continues
+  await tick()
+  assert.deepEqual(h.ready.map((r) => r[0]), ['1/1/0'])
+  assert.deepEqual(h.calls, ['1/1/0'])
+  h.cache.want([tl(3), tl(2)])
+  assert.deepEqual(h.calls, ['1/1/0'])
+  h.cache.resume()
+  assert.deepEqual(h.calls, ['1/1/0', '1/3/0'])
+  h.cache.resume() // idempotent
+  assert.equal(h.calls.length, 2)
 })

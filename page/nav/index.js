@@ -3,15 +3,16 @@ import { Geolocation, Vibrator, VIBRATOR_SCENE_SHORT_STRONG, VIBRATOR_SCENE_NOTI
   VIBRATOR_SCENE_DURATION, VIBRATOR_SCENE_STRONG_REMINDER } from '@zos/sensor'
 import { setPageBrightTime, setWakeUpRelaunch, pauseDropWristScreenOff, resetDropWristScreenOff,
   resetPageBrightTime } from '@zos/display'
-import { rmSync } from '@zos/fs'
+import { rmSync, readdirSync } from '@zos/fs'
 import { BasePage } from '@zeppos/zml/base-page'
 import { pagePlugin } from '@zeppos/zml/file-pipeline/page'
 import { createNavigator } from '../../shared/nav-engine.js'
 import { formatDistance, formatDuration } from '../../shared/geo.js'
 import { METHOD } from '../../shared/protocol.js'
 import { project, tileUrl } from '../../shared/mercator.js'
-import { visibleTiles, corridorTiles, createTileCache } from '../../shared/tile-plan.js'
-import { routeOverlay, toScreen, inRect, assignTiles } from './map-overlay.js'
+import { visibleTiles, corridorTiles, createTileCache, planWant } from '../../shared/tile-plan.js'
+import { routeOverlay, toScreen, inRect, assignTiles, diffSlots, slotsFromAssigned, configRetryDelay,
+  mapConfigChanged, isStaleTileFile, warningText } from './map-overlay.js'
 import * as L from './index.layout.js'
 import { interpretRouteResponse, ERROR_TEXT } from './route-result.js'
 
@@ -21,6 +22,9 @@ const DEFAULT_ZOOM = 16
 const VIEW = { w: L.W, h: L.H, cx: L.MAP_CX, cy: L.MAP_CY }
 const CLIP = { x0: 0, y0: L.TOP_H, x1: L.W, y1: L.BOT_Y } // route/markers are kept between the bands
 const CORRIDOR_MAX = 40
+const CAPACITY = 48
+const WARNING_MS = 10000
+const DOWNLOAD_DIR = 'data://download'
 
 BasePage.use(pagePlugin)
 
@@ -49,6 +53,11 @@ Page(
     },
     cache: null,
     renderTimer: null,
+    cfgTimer: null,
+    warnTimer: null,
+    cfgAttempt: 0,
+    cfgPending: false,
+    slots: [],
     gps: null,
     gpsCb: null,
     vibrator: null,
@@ -56,6 +65,7 @@ Page(
     destroyed: false,
 
     onInit() {
+      this.cleanupStaleTiles()
       this.keepAwake()
       this.state.awakeTimer = setInterval(() => this.keepAwake(), 300000)
     },
@@ -81,10 +91,23 @@ Page(
       this.fetchMapConfig()
     },
 
+    // Remove tile files left behind by a crashed session.
+    cleanupStaleTiles() {
+      try {
+        const names = readdirSync({ path: DOWNLOAD_DIR })
+        if (!Array.isArray(names)) return
+        for (const n of names) {
+          if (!isStaleTileFile(n)) continue
+          try { rmSync({ path: DOWNLOAD_DIR + '/' + n }) } catch (e) { /* ignore */ }
+        }
+      } catch (e) { /* fs API unavailable */ }
+    },
+
     // ---- map view ----
     buildMap() {
       const w = this.w
       w.tiles = []
+      this.slots = []
       for (let i = 0; i < L.TILE_POOL; i++) {
         const t = hmUI.createWidget(hmUI.widget.IMG, { ...L.TILE })
         t.setProperty(hmUI.prop.VISIBLE, false)
@@ -106,39 +129,84 @@ Page(
       w.arrowGroup = [w.arrow, w.dist, w.road, w.line, w.remain, w.eta]
     },
 
+    // Requests the map config; on failure retries with backoff (10 s, 30 s, then every 60 s).
     fetchMapConfig() {
-      // Failure is not fatal: map view then shows the black background with the route overlay only.
+      if (this.destroyed || this.cfgPending) return
+      if (this.cfgTimer) { clearTimeout(this.cfgTimer); this.cfgTimer = null }
+      this.cfgPending = true
+      const retry = () => {
+        this.cfgPending = false
+        if (this.destroyed) return
+        const d = configRetryDelay(this.cfgAttempt++)
+        this.cfgTimer = setTimeout(() => { this.cfgTimer = null; this.fetchMapConfig() }, d)
+      }
       this.request({ method: METHOD.GET_MAP_CONFIG }, { timeout: MAP_CONFIG_TIMEOUT_MS }).then(
         (res) => {
           if (this.destroyed) return
+          this.cfgPending = false
+          let ok = false
           try {
             const m = res && res.ok && res.map
-            if (!m || typeof m.urlTemplate !== 'string') return
-            const zoom = Math.max(1, Math.min(19, parseInt(m.zoom, 10) || DEFAULT_ZOOM))
-            this.state.map = {
-              urlTemplate: m.urlTemplate,
-              subdomains: Array.isArray(m.subdomains) ? m.subdomains : [],
-              zoom,
-              attribution: typeof m.attribution === 'string' ? m.attribution : '',
+            if (m && typeof m.urlTemplate === 'string') {
+              ok = true
+              this.applyMapConfig(m, res.warning)
             }
-            this.w.attrS.setProperty(hmUI.prop.TEXT, this.state.map.attribution)
-            this.cache = createTileCache({
-              capacity: 48,
-              download: (t) => this.downloadFile(
-                tileUrl(this.state.map.urlTemplate, t.z, t.x, t.y, this.state.map.subdomains),
-                { convertImage: true, timeout: 60000 }
-              ),
-              remove: (path) => { try { rmSync({ path }) } catch (e) { /* ignore */ } },
-              onReady: () => this.scheduleRender(),
-            })
-            this.requestTiles()
-            this.scheduleRender()
           } catch (e) {
             console.log('ZNav map config error: ' + (e && e.message))
           }
+          if (ok) this.cfgAttempt = 0
+          else retry()
         },
-        () => { /* map unavailable: overlay only */ }
+        retry
       )
+    },
+
+    applyMapConfig(m, topWarning) {
+      const zoom = Math.max(1, Math.min(19, parseInt(m.zoom, 10) || DEFAULT_ZOOM))
+      const next = {
+        urlTemplate: m.urlTemplate,
+        subdomains: Array.isArray(m.subdomains) ? m.subdomains : [],
+        zoom,
+        attribution: typeof m.attribution === 'string' ? m.attribution : '',
+      }
+      const changed = !this.cache || mapConfigChanged(this.state.map, next)
+      this.state.map = next
+      this.showAttribution(m.warning || topWarning)
+      if (!changed) return
+      if (this.cache) { try { this.cache.clear() } catch (e) { /* ignore */ } }
+      this.cache = createTileCache({
+        capacity: CAPACITY,
+        download: (t) => {
+          const mp = this.state.map
+          return this.downloadFile(tileUrl(mp.urlTemplate, t.z, t.x, t.y, mp.subdomains),
+            { convertImage: true, timeout: 60000 })
+        },
+        remove: (path) => { try { rmSync({ path }) } catch (e) { /* ignore */ } },
+        onReady: () => this.scheduleRender(),
+      })
+      if (this.state.requesting) this.cache.pause()
+      this.requestTiles()
+      this.scheduleRender()
+    },
+
+    // Warning (if any) replaces the attribution for WARNING_MS, then attribution returns.
+    showAttribution(warning) {
+      const w = this.w
+      if (this.warnTimer) { clearTimeout(this.warnTimer); this.warnTimer = null }
+      const text = warningText(warning)
+      if (!text) {
+        w.attrS.setProperty(hmUI.prop.COLOR, L.ATTR_S.color)
+        w.attrS.setProperty(hmUI.prop.TEXT, this.state.map.attribution)
+        return
+      }
+      w.attrS.setProperty(hmUI.prop.COLOR, 0xff9800)
+      w.attrS.setProperty(hmUI.prop.TEXT, text)
+      this.warnTimer = setTimeout(() => {
+        this.warnTimer = null
+        if (this.destroyed) return
+        w.attrS.setProperty(hmUI.prop.COLOR, L.ATTR_S.color)
+        w.attrS.setProperty(hmUI.prop.TEXT, this.state.map ? this.state.map.attribution : '')
+      }, WARNING_MS)
     },
 
     toggleView() {
@@ -159,7 +227,10 @@ Page(
       const map = nav && st.view === 'map'
       const vis = (widget, v) => widget.setProperty(hmUI.prop.VISIBLE, v)
       w.mapGroup.forEach((x) => vis(x, map))
-      if (map) w.tiles.forEach((t) => vis(t, false)) // re-shown by renderMap as needed
+      if (map) {
+        w.tiles.forEach((t) => vis(t, false)) // re-shown by renderMap as needed
+        this.slots = [] // all hidden now: forget cached slot state
+      }
       w.arrowGroup.forEach((x) => vis(x, nav && !map))
       vis(w.canvas, nav)
       if (!map) {
@@ -179,11 +250,11 @@ Page(
         const z = st.map.zoom
         const c = project(st.fix.lat, st.fix.lon, z)
         const from = st.lastS && typeof st.lastS.segIndex === 'number' ? st.lastS.segIndex : 0
-        const want = [
-          ...visibleTiles(c, VIEW, z, 1),
-          ...corridorTiles(st.route.points, z, from, 1, CORRIDOR_MAX),
-        ]
-        this.cache.want(want)
+        this.cache.want(planWant(
+          visibleTiles(c, VIEW, z, 1),
+          corridorTiles(st.route.points, z, from, 1, CORRIDOR_MAX),
+          CAPACITY
+        ))
       } catch (e) {
         console.log('ZNav tile request error: ' + (e && e.message))
       }
@@ -208,14 +279,15 @@ Page(
       const used = st.map && this.cache
         ? assignTiles(visibleTiles(center, VIEW, z, 0), (k) => this.cache.get(k), L.TILE_POOL)
         : []
-      for (let i = 0; i < w.tiles.length; i++) {
-        const t = w.tiles[i]
-        const u = used[i]
-        if (u) {
+      const nextSlots = slotsFromAssigned(used, w.tiles.length)
+      for (const u of diffSlots(this.slots, nextSlots)) {
+        const t = w.tiles[u.slot]
+        if (u.visible) {
           t.setProperty(hmUI.prop.MORE, { x: u.x, y: u.y, w: L.TILE_SIZE, h: L.TILE_SIZE, src: u.src })
-          t.setProperty(hmUI.prop.VISIBLE, true)
+          if (!u.wasVisible) t.setProperty(hmUI.prop.VISIBLE, true)
         } else t.setProperty(hmUI.prop.VISIBLE, false)
       }
+      this.slots = nextSlots
       // overlay
       const proj = (lat, lon) => project(lat, lon, z)
       const s = st.lastS
@@ -246,6 +318,10 @@ Page(
       this.stopGps()
       if (this.renderTimer) clearTimeout(this.renderTimer)
       this.renderTimer = null
+      if (this.cfgTimer) clearTimeout(this.cfgTimer)
+      this.cfgTimer = null
+      if (this.warnTimer) clearTimeout(this.warnTimer)
+      this.warnTimer = null
       try { this.cache && this.cache.clear() } catch (e) { /* ignore */ }
       this.cache = null
       if (this.state.awakeTimer) clearInterval(this.state.awakeTimer)
@@ -307,6 +383,7 @@ Page(
       const st = this.state
       if (st.requesting || !st.fix) return
       st.requesting = true
+      if (this.cache) this.cache.pause()
       st.lastRouteAt = Date.now()
       if (!reroute) this.setPhase('loading')
       // Two separate failure paths: the request promise rejecting means a transport problem
@@ -315,6 +392,7 @@ Page(
       const fail = (text) => {
         st.requesting = false
         st.rerouting = false
+        if (this.cache) this.cache.resume()
         if (reroute && st.nav) return // keep navigating on old route; retry after backoff
         try { this.setPhase('error', text) } catch (e) { console.log('ZNav setPhase error: ' + (e && e.message)) }
       }
@@ -331,6 +409,7 @@ Page(
           }
           try {
             st.requesting = false
+            if (this.cache) this.cache.resume()
             st.route = r.route
             st.lastS = null
             if (st.nav) st.nav.reset(r.route)
@@ -341,6 +420,7 @@ Page(
             st.rerouting = false
             this.setPhase('navigating')
             this.handleState(st.nav.update(st.fix))
+            this.fetchMapConfig() // pick up provider/zoom changes for the new route
           } catch (e) {
             console.log('ZNav route handling error: ' + (e && e.message))
             fail(ERROR_TEXT.APP)
