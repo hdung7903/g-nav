@@ -1,0 +1,20 @@
+{
+  "name": "znav",
+  "version": "1.0.0",
+  "description": "Turn-by-turn navigation for Amazfit Active 2 (Zepp OS)",
+  "main": "app.js",
+  "scripts": {
+    "test": "node --test test/*.test.js app-side/__tests__/*.test.mjs",
+    "build": "zeus build",
+    "preview": "zeus preview",
+    "assets": "node scripts/gen-arrows.mjs"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "@zeppos/device-types": "^4.0.0",
+    "@zeppos/zeus-cli": "^1.10.3"
+  },
+  "dependencies": {
+    "@zeppos/zml": "^0.0.50"
+  }
+}
