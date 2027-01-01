@@ -16,5 +16,6 @@
   },
   "dependencies": {
     "@zeppos/zml": "^0.0.50"
-  }
+  },
+  "packageManager": "pnpm@12.31.0"
 }

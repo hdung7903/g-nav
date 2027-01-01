@@ -15,12 +15,12 @@ Chi tiết giao thức: `docs/ARCHITECTURE.md`.
 
 ## Build / chạy thử / cài đặt
 ```sh
-npm install
-npm test                      # unit test (node --test)
-npm run assets                # (tuỳ chọn) sinh lại ảnh mũi tên + icon
-npx zeus login                # đăng nhập tài khoản Zepp
-npx zeus build                # build ra dist/*.zab
-npx zeus preview              # hiện mã QR
+pnpm install
+pnpm test                      # unit test (node --test)
+pnpm run assets                # (tuỳ chọn) sinh lại ảnh mũi tên + icon
+pnpm exec zeus login                # đăng nhập tài khoản Zepp
+pnpm exec zeus build                # build ra dist/*.zab
+pnpm exec zeus preview              # hiện mã QR
 ```
 Trên iPhone: bật **Developer Mode** trong app Zepp (Profile -> Settings -> About -> bấm nhiều lần vào biểu tượng Zepp, rồi vào Developer Mode), quét mã QR từ `zeus preview` để cài app lên đồng hồ. Mở app **ZNav** trên đồng hồ, đặt điểm đến trong cài đặt của app trong Zepp.
 
