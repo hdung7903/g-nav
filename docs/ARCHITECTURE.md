@@ -98,4 +98,4 @@ Also exported from `shared/geo.js`: `haversine(a, b)`, `projectOnSegment(p, a, b
 - Nav engine starts at `stepIndex = 1` (skips the leading `depart`) so the first thing shown is the first real turn.
 - Side service ignores unknown request methods (no reply) so ZML built-in plugins can handle theirs.
 - Side `fetch` is called in Zepp's object form `fetch({ url, method, headers })`.
-- Tests: `npm test`. Build: `npx zeus build` (produces `dist/*.zab`).
+- Tests: `pnpm test`. Build: `pnpm exec zeus build` (produces `dist/*.zab`).
